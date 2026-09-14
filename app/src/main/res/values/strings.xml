@@ -363,4 +363,9 @@
     <string name="medication_stability_alert_channel_description">當藥物儲存條件超出安全範圍時發出警報</string>
     <string name="medication_stability_alert_title">藥物穩定性警報: %s</string>
     <string name="medication_stability_alert_text">%s: 目前數值為 %.1f</string>
+    <string name="snooze_10_minutes">延後 10 分鐘</string>
+    <string name="medication_save_failed">藥物資料儲存失敗，請稍後再試</string>
+    <string name="medication_amount_invalid">藥物總數超出可支援範圍</string>
+    <string name="firmware_file_invalid">韌體檔案無法讀取或超過大小限制</string>
+    <string name="firmware_update_failed">韌體更新失敗，請確認藥盒連線後再試</string>
 </resources>

@@ -1,11 +1,9 @@
 package com.example.medicationreminderapp
 
 import android.Manifest
-import android.app.AlarmManager
 import android.app.AlertDialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
@@ -14,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
 import android.view.Menu
 import android.view.MenuItem
@@ -51,10 +48,11 @@ import javax.inject.Inject
     internal lateinit var binding: ActivityMainBinding
     private val viewModel: MainViewModel by viewModels()
     @Inject lateinit var bluetoothLeManager: BluetoothLeManager
-    private var alarmManager: AlarmManager? = null
     private lateinit var prefs: SharedPreferences
     private lateinit var updateManager: UpdateManager
     private var currentEngineeringModeState: Boolean? = null
+    private var tabLayoutMediator: TabLayoutMediator? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val requestNotificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
         if (!isGranted) { Toast.makeText(this, getString(R.string.notification_permission_denied), Toast.LENGTH_LONG).show() }
@@ -85,8 +83,7 @@ import javax.inject.Inject
             insets
         }
 
-        alarmManager = getSystemService(ALARM_SERVICE) as? AlarmManager
-        bluetoothLeManager.listener = this
+        bluetoothLeManager.addListener(this)
         updateManager = UpdateManager(this.applicationContext)
 
         createNotificationChannel()
@@ -132,7 +129,7 @@ import javax.inject.Inject
             }
         })
         // Postpone UI update to ensure fragment manager has restored its state
-        Handler(Looper.getMainLooper()).post {
+        mainHandler.post {
             updateUiForFragment(supportFragmentManager.backStackEntryCount > 0)
         }
     }
@@ -158,39 +155,27 @@ import javax.inject.Inject
     }
 
     private fun observeViewModel() {
+        // Register this observer once.  Registering it inside repeatOnLifecycle
+        // created another LiveData observer after every stop/start cycle.
+        viewModel.requestBleAction.observe(this) { action ->
+            if (viewModel.isBleConnected.value) {
+                when (action) {
+                    MainViewModel.BleAction.REQUEST_ENV_DATA -> bluetoothLeManager.requestEnvironmentData()
+                    MainViewModel.BleAction.REQUEST_HISTORIC_ENV_DATA -> bluetoothLeManager.requestHistoricEnvironmentData()
+                }
+            } else {
+                Toast.makeText(this, R.string.connect_box_first, Toast.LENGTH_SHORT).show()
+            }
+        }
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch {
-                    viewModel.bleStatus.collect { statusResId ->
-                        viewModel.setBleStatus(statusResId)
-                    }
-                }
-
                 launch {
                     viewModel.isEngineeringMode.collect { isEnabled ->
                         if (currentEngineeringModeState != isEnabled) {
                             currentEngineeringModeState = isEnabled
                             setupViewPagerAndTabs(isEnabled)
                         }
-                    }
-                }
-
-                 launch {
-                    viewModel.isReconnecting.collect { _ ->
-                        // You can add UI changes here based on the reconnecting state if needed
-                        // For example, showing/hiding a progress bar
-                    }
-                }
-
-
-                viewModel.requestBleAction.observe(this@MainActivity) { action ->
-                    if (viewModel.isBleConnected.value) {
-                        when (action) {
-                            MainViewModel.BleAction.REQUEST_ENV_DATA -> bluetoothLeManager.requestEnvironmentData()
-                            MainViewModel.BleAction.REQUEST_HISTORIC_ENV_DATA -> bluetoothLeManager.requestHistoricEnvironmentData()
-                        }
-                    } else {
-                        Toast.makeText(this@MainActivity, R.string.connect_box_first, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -210,8 +195,9 @@ import javax.inject.Inject
     private fun setupViewPagerAndTabs(isEngineeringMode: Boolean) {
         val currentTabPosition = binding.tabLayout.selectedTabPosition.takeIf { it != -1 } ?: 0
 
+        tabLayoutMediator?.detach()
         binding.viewPager.adapter = ViewPagerAdapter(this, isEngineeringMode)
-        TabLayoutMediator(binding.tabLayout, binding.viewPager) { tab, position ->
+        tabLayoutMediator = TabLayoutMediator(binding.tabLayout, binding.viewPager) { tab, position ->
             tab.text = when (position) {
                 0 -> getString(R.string.tab_reminders)
                 1 -> getString(R.string.tab_medication_list)
@@ -220,7 +206,7 @@ import javax.inject.Inject
                 4 -> getString(R.string.tab_environment)
                 else -> null
             }
-        }.attach()
+        }.also { it.attach() }
 
         if (currentTabPosition < binding.tabLayout.tabCount) {
             binding.viewPager.setCurrentItem(currentTabPosition, false)
@@ -245,22 +231,23 @@ import javax.inject.Inject
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
+        tabLayoutMediator?.detach()
+        tabLayoutMediator = null
+        bluetoothLeManager.removeListener(this)
         bluetoothLeManager.disconnect()
+        super.onDestroy()
     }
 
     private fun requestAppPermissions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (alarmManager?.canScheduleExactAlarms() == false) {
-                startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
-            }
-        }
+        // Exact alarms are optional.  AlarmScheduler and the receivers fall back
+        // to setAndAllowWhileIdle(), so startup must not repeatedly interrupt the
+        // user with the special-access settings screen.
     }
 
     fun requestBluetoothPermissionsAndScan() {
@@ -297,11 +284,10 @@ import javax.inject.Inject
 
     override fun onDeviceConnected() {
         viewModel.setBleConnectionState(true)
-        runOnUiThread {
-            Handler(Looper.getMainLooper()).postDelayed({ bluetoothLeManager.requestStatus() }, 500)
-            Handler(Looper.getMainLooper()).postDelayed({ bluetoothLeManager.syncTime() }, 1000)
-            Handler(Looper.getMainLooper()).postDelayed({ bluetoothLeManager.requestEngineeringModeStatus() }, 1500)
-        }
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.postDelayed({ bluetoothLeManager.requestStatus() }, 500)
+        mainHandler.postDelayed({ bluetoothLeManager.syncTime() }, 1000)
+        mainHandler.postDelayed({ bluetoothLeManager.requestEngineeringModeStatus() }, 1500)
     }
 
     override fun onDeviceDisconnected() {
@@ -355,6 +341,7 @@ import javax.inject.Inject
 
     override fun onHistoricDataComplete() {
         viewModel.onHistoricDataSyncCompleted()
+        viewModel.setBleStatus(R.string.historic_data_sync_complete)
     }
     
     override fun onWifiStatusUpdate(status: Int) {

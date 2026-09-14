@@ -22,7 +22,10 @@ A smart medication reminder application integrated with an ESP32-based smart pil
 *   **統一 UI 風格：** 全 App 統一的按鈕樣式，提供更一致的使用者體驗。
 *   **工程模式：** 可直接從 App 切換硬體工程模式以進行診斷。
 *   **Wi-Fi 設定：** 透過 BLE 直接設定 ESP32 的 Wi-Fi 連線。介面已全面升級為 Material Design 風格，並加入輸入驗證與清晰指引。
-*   **鬧鐘系統：** 可在 ESP32 藥盒上設定最多 8 組藥倉鬧鐘，提供獨立提醒功能。
+*   **鬧鐘系統：** 可在 ESP32 藥盒上設定最多 8 組獨立藥倉鬧鐘；Android 也會為每個服藥時間建立獨立排程。
+*   **逐劑量狀態追蹤：** 每個 Android 劑量都有獨立的鬧鐘／通知識別；通知支援「已服用」與「延後 10 分鐘」，漏服檢查、庫存扣除及服藥紀錄皆具備去重處理。
+*   **以 Room 為資料來源：** 藥物 CRUD、庫存、服藥紀錄、報表、小工具及開機後鬧鐘恢復都以 Room 為唯一資料來源；首次啟動會安全遷移舊版 SharedPreferences 資料。
+*   **可靠 BLE 傳輸：** GATT 寫入透過單一指令佇列序列化，通知準備完成前不會送出指令；指令／通知設定逾時會清理連線並處理重連。BLE OTA 只會在上一個 GATT 寫入成功後傳送下一個 16-byte 區塊。
 *   **互動圖表：** 透過互動式折線圖檢視溫濕度趨勢，支援平移、縮放與數據點查看。
 *   **App 內更新：** 自動檢查 GitHub Releases 上的新版本。
     *   **頻道選擇：** 使用者可在設定頁面選擇 **Stable (穩定版)**、**Dev (開發版)** 或瀏覽 **活躍中的開發分支**。
@@ -42,18 +45,30 @@ A smart medication reminder application integrated with an ESP32-based smart pil
 
 ## ESP32 韌體
 
-ESP32 韌體採用模組化架構設計，以實現高可讀性與可維護性，所有主要元件皆存放於 `esp32/src/` 目錄中。Wi-Fi 帳密會透過 App 設定；若需要天氣或 OTA，請以私有 build flag 提供 `OPENWEATHER_API_KEY` 與 `OTA_PASSWORD`。
+ESP32 韌體採用模組化架構設計，以實現高可讀性與可維護性，所有主要元件皆存放於 `esp32/src/` 目錄中。Wi-Fi 帳密會透過 App 設定；若需要天氣或 OTA，請以私有 build flag 提供 `OPENWEATHER_API_KEY` 與 `OTA_PASSWORD`。目前目標硬體為 ESP32-C6。
 
 ### 核心模組
-*   **`main.ino`**: 主進入點，協調不同模組的運作。
-*   **`ble_handler`**: 管理所有藍牙低功耗 (BLE) 通訊。
-*   **`display`**: 處理所有螢幕繪圖和 UI 邏輯。
-*   **`hardware`**: 控制硬體周邊設備（馬達、蜂鳴器、感測器）。此模組已重構，改為使用 **ESP32 原生 LEDC** 周邊來控制伺服馬達，確保對 ESP32-C6 的相容性與精準的 PWM 訊號產生。
-*   **`input`**: 管理來自旋轉編碼器和按鈕的使用者輸入。
-*   **`storage`**: 處理快閃記憶體儲存操作 (SPIFFS, Preferences)。
-*   **`wifi_ota`**: 管理 Wi-Fi 連線、NTP 同步和 OTA 更新。
-*   **`config.h`**: 集中化的常數、腳位定義與設定。
-*   **`globals.h`**: 全域變數宣告。
+*   **`esp32.ino`**：Arduino sketch 入口與主事件迴圈。
+*   **`ble_handler`**：管理 BLE 服務、指令、通知、鬧鐘設定與 BLE OTA 接收。
+*   **`display`**：處理 OLED 繪圖與 UI 邏輯。
+*   **`hardware`**：控制馬達、蜂鳴器、感測器、鬧鐘狀態與 LED 燈條；伺服馬達使用 ESP32 原生 **LEDC**，相容 ESP32-C6。
+*   **`input`**：管理旋轉編碼器與實體按鈕。
+*   **`storage`**：處理 SPIFFS、Preferences 與環境歷史環形緩衝區。
+*   **`wifi_ota`**：管理 Wi-Fi 連線、非同步 NTP 設定、有逾時限制的天氣請求與 Wi-Fi OTA 更新。
+*   **`config.h`**：集中管理常數、腳位、協定 OpCode 與 build flag 預設值。
+*   **`globals.h`**：各模組共用的全域變數宣告。
+
+### 執行迴圈與鬧鐘即時性
+
+鬧鐘路徑與主迴圈中的慢速服務刻意隔離：
+
+* `checkAlarm()` 與 `handleAlarm()` 會在感測器、歷史資料、天氣、顯示與輸入處理前執行。`isAlarmRinging` 為 true 時，鬧鐘處理完成便立即離開迴圈。
+* 鬧鐘 LED 與音效採增量更新，不會在每次迴圈都重新繪製。
+* NTP 使用 `configTime()` 啟動同步，不等待可能長達數秒的 `getLocalTime()` timeout；時鐘尚未有效前會跳過鬧鐘檢查。
+* 天氣請求有頻率限制及連線／讀取 timeout，鬧鐘響起期間不會啟動。
+* 歷史資料分批傳送，BLE 指令在解析前會先驗證封包長度。
+
+鬧鐘響起期間完全不會進入上述慢速服務；鬧鐘之外，網路操作受 timeout 限制，歷史資料採增量處理。後續修改 BLE 指令流程時，也應維持這項隔離。
 
 ### 腳位配置 (`config.h`)
 
@@ -95,8 +110,12 @@ App 與 ESP32 智慧藥盒之間的通訊基於自訂的二進位協定，透過
 | **取得環境數據** | `0x30` | 無 | 單次請求目前溫濕度 (回傳 `0x90`)。 |
 | **取得歷史數據** | `0x31` | 無 | 請求儲存的環境歷史記錄 (回傳一系列 `0x91`，以 `0x92` 結束)。 |
 | **訂閱即時數據** | `0x32` | 無 | 啟用環境數據自動推送。 |
-| **設定鬧鐘** | `0x41` | `Slot(1B)`, `時(1B)`, `分(1B)`, `啟用(1B)` | 設定對應藥倉的硬體鬧鐘。`Slot`：1-8，`啟用`：1/0；包含指令碼在內的完整封包共 5 bytes。 |
+| **取消訂閱即時數據** | `0x33` | 無 | 停止環境數據自動通知。 |
+| **設定鬧鐘** | `0x41` | `Slot(1B)`, `時(1B)`, `分(1B)`, `啟用(1B)` | 設定一組藥倉鬧鐘。`Slot`：1-8，`時`：0-23，`分`：0-59，`啟用`：1/0；包含指令碼在內的完整封包共 5 bytes。 |
 | **引導藥盒** | `0x42` | `Slot(1B)` | 指示藥盒旋轉至指定藥槽 (1-8)。 |
+| **BLE OTA 開始** | `0x50` | `映像大小(4B，小端序)` | 開始 BLE 韌體更新；包含指令碼在內的完整封包共 5 bytes。 |
+| **BLE OTA 資料** | `0x51` | `韌體資料(1-16B)` | App 每次只傳送一個區塊，上一筆 GATT 寫入成功後才會傳送下一筆。 |
+| **BLE OTA 結束** | `0x52` | 無 | 驗證宣告的映像大小、完成更新並重新啟動 ESP32。 |
 
 ### 回應參考 (ESP32 -> App)
 
@@ -107,32 +126,52 @@ App 與 ESP32 智慧藥盒之間的通訊基於自訂的二進位協定，透過
 | **服藥通知** | `0x81` | `SlotID(1B)` | 由藥盒實體按鈕觸發，回報使用者已取藥。 |
 | **時間同步確認** | `0x82` | 無 | 確認時間已同步。 |
 | **工程模式回報** | `0x83` | `狀態(1B)` | `0x01`：已啟用，`0x00`：已停用。 |
-| **環境數據** | `0x90` | `溫度(2B)`, `濕度(2B)` | 即時感測器數據。數值為 `Short` (x100)。 |
-| **歷史數據** | `0x91` | `時間戳(4B)`, `溫度(2B)`, `濕度(2B)` | 一筆或多筆歷史記錄。 |
+| **Wi-Fi 狀態** | `0x84` | `狀態(1B)` | `0x00`：連線中，`0x01`：已連線，`0x02`：連線失敗。 |
+| **環境數據** | `0x90` | `溫度(2B)`, `濕度(2B)` | 即時感測器數據；數值為有號小端序 `Short` (x100)。 |
+| **歷史數據** | `0x91` | `時間戳(4B)`, `溫度(2B)`, `濕度(2B)` | 一筆或多筆記錄；每筆 8 bytes，時間戳為小端序秒數，溫度與濕度為有號小端序 `Short` (x100)。 |
 | **同步完成** | `0x92` | 無 | 表示歷史數據傳輸結束。 |
-| **錯誤回報** | `0xEE` | `錯誤碼(1B)` | `0x02`：感測器錯誤，`0x03`：未知指令，`0x04`：存取錯誤。 |
+| **錯誤回報** | `0xEE` | `錯誤碼(1B)` | `0x02`：感測器錯誤，`0x03`：錯誤／未知指令，`0x04`：儲存／更新存取錯誤，`0x05`：封包長度或數值無效。 |
 
 ## 藍牙協定版本控制
 
-為確保 App 與 ESP32 韌體在功能演進過程中的相容性，引入了協定版本控制機制。
+通知啟用後，App 會立即請求協定版本；目前韌體回報 **第 3 版**。
 
-*   **握手：** 連線建立後，App 會向 ESP32 請求協定版本 (指令 `0x01`)。
-*   **向下相容：** App 會根據回報的版本調整資料解析邏輯。
-    *   **第 1 版：** 舊版協定 (單筆歷史記錄)。
-    *   **第 2 版：** 批次歷史數據傳輸 (每封包 5 筆記錄) 與優化的整數型感測器數據格式。
-    *   **第 3 版：** 新增鬧鐘設定支援 (指令 `0x41`)。
+*   **第 1 版：** 舊版歷史回應，每個 `0x91` 通知包含一筆 8-byte 記錄。
+*   **第 2 版：** 批次歷史回應，每個 `0x91` 通知最多包含五筆 8-byte 記錄。
+*   **第 3 版：** 新增以藥倉為單位的鬧鐘封包 (`0x41`) 與目前鬧鐘相容行為。
+*   **目前擴充：** Wi-Fi 狀態回報 (`0x84`) 與 BLE OTA (`0x50`-`0x52`) 已列於上方；修改時必須維持與目前韌體相同的長度格式。
+
+若修改封包格式，請同步更新 `BluetoothLeManager.kt` 與 `esp32/src/ble_handler.cpp`。藥槽編號固定為 **1 至 8**，0 號藥槽無效。
 
 ## 快速開始
 
-1.  **複製專案：** `git clone https://github.com/thumb2086/Medication_reminder.git`
-2.  **使用 Android Studio 開啟：** 將專案匯入 Android Studio (建議使用 Ladybug | 2024.2.1 或更新版本)。
-3.  **建置並執行：** 連接 Android 裝置 (Android 10+) 或使用模擬器執行應用程式。
+### Android 應用程式
+
+1. **複製專案：** `git clone https://github.com/thumb2086/Medication_reminder.git`
+2. **使用 Android Studio 開啟：** 建議使用 Android Studio Ladybug (2024.2.1) 或更新版本。
+3. **使用 JDK 17：** GitHub Actions 使用 Temurin JDK 17；Android 模組以 API 36 編譯，支援 Android 10/API 29 以上。
+4. **本機建置：**
+   ```bash
+   chmod +x gradlew
+   ./gradlew assembleDebug
+   ```
+5. **在實機執行：** 需要支援 BLE 的 Android 裝置。Android 12+ 需要執行階段藍牙掃描／連線權限；Android 13+ 另需要通知權限。精確鬧鐘不是必要條件，未授權時 App 會退回可在閒置模式執行的非精確鬧鐘。
+
+### ESP32 韌體
+
+使用 Arduino IDE／CLI 開啟 `esp32/esp32.ino`，並選擇目標 ESP32-C6 開發板；依 include 安裝 `U8g2`、`AiEsp32RotaryEncoder`、`DHT`、ESP32 BLE／Wi-Fi／OTA 支援及 `Adafruit NeoPixel` 等函式庫。請以私有設定提供密鑰，不要提交到版本庫：
+
+```text
+-DOPENWEATHER_API_KEY="your-key" -DOTA_PASSWORD="your-password"
+```
+
+Wi-Fi 請由 Android App 透過 BLE 設定；不要把 Wi-Fi 帳密、API key 或 OTA 密碼寫入原始碼。
 
 ## CI/CD 與版本控制
 
 本專案使用 GitHub Actions 進行持續整合與自動化版本管理。
 
-*   **Stable 發布：** 推送以 `v` 開頭的標籤 (例如 `v1.1.8`) 時觸發。會在 `main` 頻道建立永久發布版本。
+*   **Stable 發布：** 推送以 `v` 開頭的標籤 (例如 `v1.2.0`) 時觸發。會在 `main` 頻道建立永久發布版本。
 *   **Feature/Dev 發布：** 推送至 `dev`, `fix-*`, 或 `feat-*` 分支時觸發。
     *   為該分支產生專屬的更新頻道 (例如 `update_feat_login.json`)。
     *   建置對應版本名稱的 APK。
@@ -176,9 +215,11 @@ App 與 ESP32 智慧藥盒之間的通訊基於自訂的二進位協定，透過
     -   **`BootReceiver.kt`**：在裝置重新啟動後重新排程鬧鐘的 BroadcastReceiver。
     -   **`MainActivity.kt`**：應用程式的主要入口點，託管各種 Fragment 並管理整體 UI 流程。
     -   **`AlarmReceiver.kt`**：用於處理排程藥物鬧鐘的 BroadcastReceiver。
-    -   **`AppRepository.kt`**：中央數據儲存庫，抽象化數據源（例如本地數據庫、藍牙）。
-    -   **`AlarmScheduler.kt`**：管理藥物鬧鐘的排程和取消。
-    -   **`SnoozeReceiver.kt`**：用於處理通知中貪睡操作的 BroadcastReceiver。
+    -   **`AppRepository.kt`**：以 Room 為核心的資料儲存庫、遷移邊界、庫存／歷史資料來源及小工具／報表更新協調器。
+    -   **`data/database/`**：Room 資料庫、藥物 DAO、服藥紀錄 DAO 與資料實體。
+    -   **`AlarmScheduler.kt`**：管理每個劑量的鬧鐘排程與取消。
+    -   **`SnoozeReceiver.kt`**：處理通知中的 10 分鐘延後，不建立新的劑量識別碼。
+    -   **`MissedDoseCheckReceiver.kt`**：檢查未處理的劑量視窗，並可選擇轉發漏服 SMS。
     -   **`HistoryFragment.kt`**：顯示使用者的服藥歷史記錄。
     -   **`SensorDataPoint.kt`**：環境感測器讀數（溫度、濕度、時間戳）的數據類。
     -   **`SettingsFragment.kt`**：顯示和管理應用程式設定（例如主題、語言、更新頻道）。
@@ -186,7 +227,8 @@ App 與 ESP32 智慧藥盒之間的通訊基於自訂的二進位協定，透過
     -   **`WiFiConfigFragment.kt`**：用於在 ESP32 裝置上配置 Wi-Fi 設定的 Fragment。
     -   **`ImagePickerPreference.kt`**：用於在設定中選擇圖像的自訂 Preference 類。
     -   **`MedicationListFragment.kt`**：用於顯示和管理藥物列表的 Fragment。
-    -   **`MedicationTakenReceiver.kt`**：用於處理來自 ESP32 的「已服藥」事件的 BroadcastReceiver。
+    -   **`MedicationTakenReceiver.kt`**：處理通知確認與共用的去重服藥流程。
+    -   **`widget/`**：小工具 Provider 與 WorkManager 更新 Worker，皆從 Room 讀取最新資料。
     -   **`ReminderSettingsFragment.kt`**：用於配置特定提醒設定的 Fragment。
     -   **`MedicationReminderApplication.kt`**：自訂 `Application` 類，主要用於 Hilt 初始化和全域應用程式設定。
 -   **`app/src/main/res/`**：包含所有應用程式資源（佈局、可繪製資源、值等）。
@@ -202,7 +244,7 @@ App 與 ESP32 智慧藥盒之間的通訊基於自訂的二進位協定，透過
 #### ESP32 韌體 (`esp32/`)
 
 -   **`esp32/src/`**：包含 ESP32 韌體的 C++ 原始碼，組織成模組化元件。
-    -   **`main.ino`**：ESP32 程式的主要進入點，協調其他模組的運作。
+    -   **`esp32.ino`**：ESP32 程式的主要進入點，協調其他模組的運作。
     -   **`ble_handler.cpp/.h`**：管理藍牙低功耗 (BLE) 通訊。
     -   **`display.cpp/.h`**：處理 OLED 顯示螢幕繪圖和 UI 邏輯。
     -   **`hardware.cpp/.h`**：控制硬體周邊設備（馬達、蜂鳴器、感測器）。

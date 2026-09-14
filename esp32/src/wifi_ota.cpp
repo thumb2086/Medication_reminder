@@ -25,6 +25,7 @@ void startWiFiConnection() {
     if (savedSSID.isEmpty()) {
         wifiState = WIFI_FAILED;
         Serial.println("DEBUG: No Wi-Fi credentials configured.");
+        sendWifiStatusReport(WIFI_STATUS_FAILED);
         return;
     }
     // Keep the radio enabled and avoid delay() here.  This function can be
@@ -48,6 +49,7 @@ void handleWiFiConnection() {
 
     if (WiFi.status() == WL_CONNECTED) {
         wifiState = WIFI_CONNECTED;
+        sendWifiStatusReport(WIFI_STATUS_CONNECTED);
         Serial.printf("DEBUG: WiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
         Serial.print("WiFi Connected! IP: ");
         Serial.println(WiFi.localIP());
@@ -61,6 +63,7 @@ void handleWiFiConnection() {
         setupOTA();
     } else if (millis() - wifiConnectionStartTime > 15000) {
         wifiState = WIFI_FAILED;
+        sendWifiStatusReport(WIFI_STATUS_FAILED);
         WiFi.disconnect(false, false);
         Serial.println("DEBUG: WiFi connection failed, timeout.");
         Serial.println("WiFi Connection Failed (Timeout).");
@@ -158,7 +161,6 @@ void enterOtaMode() {
         u8g2.setFont(u8g2_font_ncenB08_tr);
         u8g2.drawStr((128 - u8g2.getStrWidth("OTA disabled")) / 2, 38, "OTA disabled");
         u8g2.sendBuffer();
-        delay(2000);
         currentUIMode = UI_MODE_MAIN_SCREENS;
         updateScreens();
         return;
@@ -169,7 +171,6 @@ void enterOtaMode() {
         u8g2.setFont(u8g2_font_ncenB08_tr);
         u8g2.drawStr((128 - u8g2.getStrWidth("Need WiFi for OTA")) / 2, 38, "Need WiFi for OTA");
         u8g2.sendBuffer();
-        delay(2000);
         currentUIMode = UI_MODE_MAIN_SCREENS;
         updateScreens();
         return;

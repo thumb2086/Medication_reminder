@@ -60,8 +60,7 @@ void handleEncoderPush() {
                         u8g2.clearBuffer(); 
                         u8g2.setFont(u8g2_font_ncenB10_tr); 
                         u8g2.drawStr((128-u8g2.getStrWidth("Starting WiFi..."))/2,38,"Starting WiFi..."); 
-                        u8g2.sendBuffer(); 
-                        delay(1000); 
+                        u8g2.sendBuffer();
                         startWiFiConnection(); 
                         returnToMainScreen(); 
                         break;
@@ -78,8 +77,7 @@ void handleEncoderPush() {
                         u8g2.clearBuffer(); 
                         u8g2.setFont(u8g2_font_ncenB10_tr); 
                         u8g2.drawStr((128-u8g2.getStrWidth("Rebooting..."))/2,38,"Rebooting..."); 
-                        u8g2.sendBuffer(); 
-                        delay(1000); 
+                        u8g2.sendBuffer();
                         ESP.restart(); 
                         break;
                     case MENU_ITEM_BACK: 

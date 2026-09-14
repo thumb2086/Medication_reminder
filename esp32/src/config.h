@@ -77,7 +77,12 @@ extern const int DAYLIGHT_OFFSET;
 #define CMD_REPORT_TAKEN            0x81 // 回報藥物已取
 #define CMD_TIME_SYNC_ACK           0x82 // 時間同步確認
 #define CMD_REPORT_ENG_MODE_STATUS  0x83 // 回報工程模式狀態
+#define CMD_REPORT_WIFI_STATUS      0x84 // 回報 Wi-Fi 連線狀態
 #define CMD_REPORT_ENV              0x90 // 回報環境數據
+
+#define WIFI_STATUS_CONNECTING      0x00
+#define WIFI_STATUS_CONNECTED       0x01
+#define WIFI_STATUS_FAILED          0x02
 #define CMD_REPORT_HISTORIC_POINT   0x91 // 回報單筆歷史紀錄
 #define CMD_REPORT_HISTORIC_END     0x92 // 歷史紀錄回報結束
 #define CMD_ERROR                   0xEE // 錯誤回報

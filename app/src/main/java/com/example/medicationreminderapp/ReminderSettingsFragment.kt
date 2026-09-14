@@ -26,7 +26,6 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 // Data class to hold the state for each dynamically created medication card
 data class MedicationCardState(
@@ -189,7 +188,9 @@ class ReminderSettingsFragment : Fragment() {
         val (cardBinding, cardState) = medicationCards.first()
 
         cardBinding.medicationNameEditText.setText(med.name)
-        cardBinding.dosageSlider.value = med.dosage.toFloat()
+        cardBinding.dosageSlider.value = med.dosage.toFloatOrNull()
+            ?.coerceIn(cardBinding.dosageSlider.valueFrom, cardBinding.dosageSlider.valueTo)
+            ?: cardBinding.dosageSlider.valueFrom
         cardBinding.reminderThresholdEditText.setText(med.reminderThreshold.toString())
 
         cardBinding.minTempEditText.setText(med.minTemp?.toString() ?: "")
@@ -206,7 +207,8 @@ class ReminderSettingsFragment : Fragment() {
         updateAllSlotSpinners()
 
         cardState.color = med.color
-        cardBinding.colorPickerButton.background = med.color.toColorInt().toDrawable()
+        val color = runCatching { med.color.toColorInt() }.getOrDefault(android.graphics.Color.WHITE)
+        cardBinding.colorPickerButton.background = color.toDrawable()
 
         cardBinding.timeChipGroup.removeAllViews()
         cardState.times.clear()
@@ -228,8 +230,21 @@ class ReminderSettingsFragment : Fragment() {
                 alarmScheduler.cancel(med)
                 syncAlarmToEsp32(med.slotNumber, 0, 0, false)
                 
-                viewModel.deleteMedication(med)
-                Toast.makeText(requireContext(), getString(R.string.medication_deleted, med.name), Toast.LENGTH_SHORT).show()
+                viewModel.deleteMedication(
+                    med,
+                    onDeleted = {
+                        if (isAdded && _binding != null) {
+                            Toast.makeText(requireContext(), getString(R.string.medication_deleted, med.name), Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onError = {
+                        runCatching { alarmScheduler.schedule(med) }
+                        syncFirstAlarmToEsp32(med)
+                        if (isAdded && _binding != null) {
+                            Toast.makeText(requireContext(), R.string.medication_save_failed, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                )
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -448,21 +463,36 @@ class ReminderSettingsFragment : Fragment() {
         val (cardBinding, cardState) = medicationCards.firstOrNull() ?: return
         val medToUpdate = editingMedication ?: return
 
-        alarmScheduler.cancel(medToUpdate)
-
         val updatedMed = createMedicationFromInput(cardBinding, cardState, medToUpdate.id)
         if (updatedMed != null) {
-            viewModel.updateMedication(updatedMed)
-            alarmScheduler.schedule(updatedMed)
-            
-            val firstTimeInMillis = updatedMed.times.toSortedMap().values.firstOrNull()
-            if (firstTimeInMillis != null) {
-                val cal = Calendar.getInstance().apply { timeInMillis = firstTimeInMillis }
-                syncAlarmToEsp32(updatedMed.slotNumber, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true)
-            }
-
-            Toast.makeText(requireContext(), getString(R.string.medication_updated, updatedMed.name), Toast.LENGTH_SHORT).show()
-            resetForm()
+            // Validate before cancelling the old alarms.  If the form is invalid,
+            // the existing reminder must keep running.
+            alarmScheduler.cancel(medToUpdate)
+            viewModel.updateMedication(
+                updatedMed,
+                onSaved = { savedMedication ->
+                    // Scheduling is independent of whether the fragment's view is
+                    // still present; Room is the source of truth even across a
+                    // rotation or a process-visible navigation change.
+                    alarmScheduler.schedule(savedMedication)
+                    if (!isAdded || _binding == null) return@updateMedication
+                    if (medToUpdate.slotNumber != savedMedication.slotNumber) {
+                        syncAlarmToEsp32(medToUpdate.slotNumber, 0, 0, false)
+                    }
+                    syncFirstAlarmToEsp32(savedMedication)
+                    Toast.makeText(requireContext(), getString(R.string.medication_updated, savedMedication.name), Toast.LENGTH_SHORT).show()
+                    resetForm()
+                },
+                onError = {
+                    // The old alarms were cancelled optimistically before the
+                    // Room write.  Restore them when persistence fails so a
+                    // transient database error cannot silently disable a dose.
+                    runCatching { alarmScheduler.schedule(medToUpdate) }
+                    if (isAdded && _binding != null) {
+                        Toast.makeText(requireContext(), R.string.medication_save_failed, Toast.LENGTH_LONG).show()
+                    }
+                }
+            )
         }
     }
 
@@ -476,7 +506,9 @@ class ReminderSettingsFragment : Fragment() {
         }
 
         for ((cardBinding, cardState) in medicationCards) {
-            val newMed = createMedicationFromInput(cardBinding, cardState, Random.nextInt())
+            // Room assigns the stable ID after the insert.  Scheduling is done in
+            // the save callback so the alarm identity matches that ID.
+            val newMed = createMedicationFromInput(cardBinding, cardState, 0)
             if (newMed == null) {
                 allFormsValid = false
                 break
@@ -485,19 +517,35 @@ class ReminderSettingsFragment : Fragment() {
         }
 
         if (allFormsValid) {
-            viewModel.addMedications(newMedications)
-            newMedications.forEach { med -> 
-                alarmScheduler.schedule(med)
-                
-                val firstTimeInMillis = med.times.toSortedMap().values.firstOrNull()
-                if (firstTimeInMillis != null) {
-                    val cal = Calendar.getInstance().apply { timeInMillis = firstTimeInMillis }
-                    syncAlarmToEsp32(med.slotNumber, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true)
+            viewModel.addMedications(
+                newMedications,
+                onSaved = { savedMedications ->
+                    savedMedications.forEach { medication ->
+                        alarmScheduler.schedule(medication)
+                        syncFirstAlarmToEsp32(medication)
+                    }
+                    if (!isAdded || _binding == null) return@addMedications
+                    Toast.makeText(requireContext(), getString(R.string.medications_added_successfully), Toast.LENGTH_SHORT).show()
+                    resetForm()
+                },
+                onError = {
+                    if (isAdded && _binding != null) {
+                        Toast.makeText(requireContext(), R.string.medication_save_failed, Toast.LENGTH_LONG).show()
+                    }
                 }
-            }
-            Toast.makeText(requireContext(), getString(R.string.medications_added_successfully), Toast.LENGTH_SHORT).show()
-            resetForm()
+            )
         }
+    }
+
+    private fun syncFirstAlarmToEsp32(medication: Medication) {
+        val firstTimeInMillis = medication.times.toSortedMap().values.firstOrNull() ?: return
+        val cal = Calendar.getInstance().apply { timeInMillis = firstTimeInMillis }
+        syncAlarmToEsp32(
+            medication.slotNumber,
+            cal.get(Calendar.HOUR_OF_DAY),
+            cal.get(Calendar.MINUTE),
+            true
+        )
     }
 
     private fun syncAlarmToEsp32(slot: Int, hour: Int, minute: Int, enable: Boolean) {
@@ -514,14 +562,15 @@ class ReminderSettingsFragment : Fragment() {
         val endDate = cardState.endDate
         val times = cardState.times
         val dosage = cardBinding.dosageSlider.value
-        val reminderThreshold = cardBinding.reminderThresholdEditText.text.toString().toIntOrNull() ?: 0
+        val reminderThreshold = cardBinding.reminderThresholdEditText.text.toString()
+            .toIntOrNull()?.coerceAtLeast(0) ?: 0
 
         val minTemp = cardBinding.minTempEditText.text.toString().toFloatOrNull()
         val maxTemp = cardBinding.maxTempEditText.text.toString().toFloatOrNull()
         val minHumidity = cardBinding.minHumidityEditText.text.toString().toFloatOrNull()
         val maxHumidity = cardBinding.maxHumidityEditText.text.toString().toFloatOrNull()
 
-        if (name.isBlank() || slot == null || startDate == null || endDate == null) {
+        if (name.isBlank() || slot == null || slot !in 1..8 || startDate == null || endDate == null) {
             Toast.makeText(requireContext(), getString(R.string.please_fill_all_fields), Toast.LENGTH_LONG).show()
             return null
         }
@@ -537,10 +586,15 @@ class ReminderSettingsFragment : Fragment() {
         }
 
         val diff = endDate.timeInMillis - startDate.timeInMillis
-        val days = TimeUnit.MILLISECONDS.toDays(diff).toInt() + 1
-        val dosesPerDay = times.size
+        val days = TimeUnit.MILLISECONDS.toDays(diff).toLong() + 1L
+        val dosesPerDay = times.size.toLong()
         val pillsPerDose = dosage.toInt()
-        val totalPills = days * dosesPerDay * pillsPerDose
+        val totalPillsLong = days * dosesPerDay * pillsPerDose.toLong()
+        if (totalPillsLong !in 1L..Int.MAX_VALUE.toLong()) {
+            Toast.makeText(requireContext(), R.string.medication_amount_invalid, Toast.LENGTH_LONG).show()
+            return null
+        }
+        val totalPills = totalPillsLong.toInt()
 
         val timesMap = times.values.mapIndexed { index, calendar -> index to calendar.timeInMillis }.toMap()
 

@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -26,12 +27,14 @@ import androidx.core.app.NotificationCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArraySet
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,7 +45,51 @@ class BluetoothLeManager @Inject constructor(
     private val repository: AppRepository
 ) {
 
-    var listener: BleListener? = null
+    private val listeners = CopyOnWriteArraySet<BleListener>()
+
+    fun addListener(listener: BleListener) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: BleListener) {
+        listeners.remove(listener)
+    }
+
+    /** Dispatch all callbacks without allowing one screen to replace another. */
+    private fun forEachListener(action: (BleListener) -> Unit) {
+        listeners.forEach { registeredListener ->
+            try {
+                action(registeredListener)
+            } catch (exception: Exception) {
+                Log.w(TAG, "BLE listener callback failed", exception)
+            }
+        }
+    }
+
+    // Internal compatibility proxy: existing callback code can call listener?.
+    // while the proxy fans the event out to every registered screen.
+    private val listener: BleListener = object : BleListener {
+        override fun onStatusUpdate(messageResId: Int, vararg formatArgs: Any) =
+            forEachListener { it.onStatusUpdate(messageResId, *formatArgs) }
+        override fun onDeviceConnected() = forEachListener { it.onDeviceConnected() }
+        override fun onDeviceDisconnected() = forEachListener { it.onDeviceDisconnected() }
+        override fun onReconnectStarted() = forEachListener { it.onReconnectStarted() }
+        override fun onReconnectFailed() = forEachListener { it.onReconnectFailed() }
+        override fun onProtocolVersionReported(version: Int) = forEachListener { it.onProtocolVersionReported(version) }
+        override fun onMedicationTaken(slotNumber: Int) = forEachListener { it.onMedicationTaken(slotNumber) }
+        override fun onBoxStatusUpdate(slotMask: Byte) = forEachListener { it.onBoxStatusUpdate(slotMask) }
+        override fun onTimeSyncAcknowledged() = forEachListener { it.onTimeSyncAcknowledged() }
+        override fun onEngineeringModeUpdate(isEngineeringMode: Boolean) =
+            forEachListener { it.onEngineeringModeUpdate(isEngineeringMode) }
+        override fun onSensorData(temperature: Float, humidity: Float) =
+            forEachListener { it.onSensorData(temperature, humidity) }
+        override fun onHistoricSensorData(timestamp: Long, temperature: Float, humidity: Float) =
+            forEachListener { it.onHistoricSensorData(timestamp, temperature, humidity) }
+        override fun onHistoricDataComplete() = forEachListener { it.onHistoricDataComplete() }
+        override fun onWifiStatusUpdate(status: Int) = forEachListener { it.onWifiStatusUpdate(status) }
+        override fun onError(errorCode: Int) = forEachListener { it.onError(errorCode) }
+        override fun onOtaProgressUpdate(progress: Int) = forEachListener { it.onOtaProgressUpdate(progress) }
+    }
 
     interface BleListener {
         fun onStatusUpdate(@StringRes messageResId: Int, vararg formatArgs: Any)
@@ -73,9 +120,24 @@ class BluetoothLeManager @Inject constructor(
     private var notifyCharacteristic: BluetoothGattCharacteristic? = null
     private var isScanning = false
     private val handler = Handler(Looper.getMainLooper())
-    private val commandQueue = ConcurrentLinkedQueue<ByteArray>()
+    // Every GATT write is serialized on the main handler.  Android permits only
+    // one outstanding write per connection; an ArrayDeque also lets OTA give its
+    // next chunk priority without allocating the complete image as commands.
+    private val commandQueue = ArrayDeque<ByteArray>()
+    private var currentCommand: ByteArray? = null
+    private var commandTimeout: Runnable? = null
+    private var notificationSetupTimeout: Runnable? = null
     private var isCommandInProgress = false
+    private var notificationsEnabled = false
+    private var servicesDiscoveryStarted = false
     private var protocolVersion: Int = 1
+
+    private var otaFirmware: ByteArray? = null
+    private var otaOffset = 0
+    private var otaBytesSent = 0
+    private var otaInProgress = false
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lastStabilityWarningAt = mutableMapOf<Int, Long>()
 
     private var shouldAutoReconnect = false
     private var lastConnectedDevice: BluetoothDevice? = null
@@ -92,6 +154,9 @@ class BluetoothLeManager @Inject constructor(
         private val NOTIFY_CHARACTERISTIC_UUID = UUID.fromString("c8c7c599-809c-43a5-b825-1038aa349e5d")
         private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val STABILITY_NOTIFICATION_CHANNEL_ID = "medication_stability_channel"
+        private const val COMMAND_TIMEOUT_MILLIS = 5_000L
+        private const val OTA_CHUNK_SIZE = 16
+        private const val STABILITY_WARNING_INTERVAL_MILLIS = 15 * 60 * 1000L
 
     }
 
@@ -102,10 +167,31 @@ class BluetoothLeManager @Inject constructor(
                 Log.d(TAG, "Connected to $deviceAddress")
                 stopReconnectSequence()
                 lastConnectedDevice = gatt.device
-                handler.post { gatt.discoverServices() }
+                handler.post {
+                    if (this@BluetoothLeManager.gatt !== gatt) return@post
+                    servicesDiscoveryStarted = false
+                    notificationsEnabled = false
+                    notificationSetupTimeout?.let(handler::removeCallbacks)
+                    notificationSetupTimeout = Runnable {
+                        if (!notificationsEnabled && this@BluetoothLeManager.gatt === gatt) {
+                            listener?.onStatusUpdate(R.string.ble_status_service_discovery_failed)
+                            disconnect()
+                        }
+                    }.also { handler.postDelayed(it, 10_000L) }
+                    // Wi-Fi credentials can be larger than the default 20-byte
+                    // ATT payload.  Negotiate before discovering services.
+                    val mtuRequested = gatt.requestMtu(247)
+                    if (!mtuRequested) discoverServicesIfNeeded(gatt)
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.d(TAG, "Disconnected from $deviceAddress with status: $status")
-                val wasConnected = this@BluetoothLeManager.gatt != null
+                if (this@BluetoothLeManager.gatt !== gatt) {
+                    gatt.close()
+                    return
+                }
+                // The callback can report a disconnect before services are
+                // discovered; it is still an unexpected connection loss.
+                val wasConnected = this@BluetoothLeManager.gatt === gatt
                 cleanupConnection()
                 handler.post { listener?.onDeviceDisconnected() }
 
@@ -115,7 +201,7 @@ class BluetoothLeManager @Inject constructor(
                 }
             } else if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Connection state change error: $status")
-                cleanupConnection()
+                if (this@BluetoothLeManager.gatt === gatt) cleanupConnection()
                 handler.post { listener?.onStatusUpdate(R.string.ble_status_connect_error, status) }
                 handler.post { listener?.onDeviceDisconnected() }
 
@@ -123,6 +209,25 @@ class BluetoothLeManager @Inject constructor(
                     Log.i(TAG, "Connection error. Starting reconnect sequence.")
                     startReconnectSequence()
                 }
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            handler.post {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "MTU negotiation failed: $status; using default MTU")
+                }
+                discoverServicesIfNeeded(gatt)
+            }
+        }
+
+        private fun discoverServicesIfNeeded(gatt: BluetoothGatt) {
+            if (this@BluetoothLeManager.gatt !== gatt || servicesDiscoveryStarted) return
+            servicesDiscoveryStarted = true
+            if (!gatt.discoverServices()) {
+                servicesDiscoveryStarted = false
+                handler.post { listener?.onStatusUpdate(R.string.ble_status_service_discovery_failed) }
+                cleanupConnection()
             }
         }
 
@@ -136,6 +241,7 @@ class BluetoothLeManager @Inject constructor(
                     disconnect()
                     return
                 }
+                notificationsEnabled = false
                 writeCharacteristic = service.getCharacteristic(WRITE_CHARACTERISTIC_UUID)
                 notifyCharacteristic = service.getCharacteristic(NOTIFY_CHARACTERISTIC_UUID)
                 if (writeCharacteristic == null || notifyCharacteristic == null) {
@@ -145,7 +251,7 @@ class BluetoothLeManager @Inject constructor(
                     return
                 }
                 handler.post { listener?.onStatusUpdate(R.string.ble_status_enabling_notifications) }
-                enableNotifications()
+                enableNotifications(gatt)
             } else {
                 Log.e(TAG, "Service discovery failed: $status")
                 handler.post { listener?.onStatusUpdate(R.string.ble_status_service_discovery_failed, status) }
@@ -153,54 +259,100 @@ class BluetoothLeManager @Inject constructor(
             }
         }
 
-        private fun enableNotifications() {
-            gatt?.let { g ->
-                notifyCharacteristic?.let { char ->
-                    g.setCharacteristicNotification(char, true)
-                    val descriptor = char.getDescriptor(CCCD_UUID)
-                    descriptor?.let {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            g.writeDescriptor(it, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            run {
-                                it.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                g.writeDescriptor(it)
-                            }
-                        }
+        private fun enableNotifications(gatt: BluetoothGatt) {
+            notifyCharacteristic?.let { char ->
+                gatt.setCharacteristicNotification(char, true)
+                val descriptor = char.getDescriptor(CCCD_UUID)
+                if (descriptor == null) {
+                    // Some peripherals expose notification support without a
+                    // discoverable CCCD.  Do not wait forever for a callback that
+                    // can never arrive.
+                    notificationsReady(gatt)
+                    return
+                }
+                notificationSetupTimeout?.let(handler::removeCallbacks)
+                notificationSetupTimeout = Runnable {
+                    if (this@BluetoothLeManager.gatt === gatt) {
+                        Log.e(TAG, "Notification descriptor write timed out")
+                        listener?.onStatusUpdate(R.string.ble_status_notification_enable_failed)
+                        disconnect()
+                    }
+                }.also { handler.postDelayed(it, COMMAND_TIMEOUT_MILLIS) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    run {
+                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        gatt.writeDescriptor(descriptor)
                     }
                 }
             }
         }
 
+        private fun notificationsReady(gatt: BluetoothGatt) {
+            if (this@BluetoothLeManager.gatt !== gatt) return
+            notificationSetupTimeout?.let(handler::removeCallbacks)
+            notificationSetupTimeout = null
+            notificationsEnabled = true
+            Log.d(TAG, "Notifications enabled. Connection fully established.")
+            reconnectAttempts = 0
+            handler.post {
+                listener?.onStatusUpdate(R.string.ble_status_notifications_enabled)
+                listener?.onDeviceConnected()
+            }
+            requestProtocolVersion()
+            enableRealtimeSensorData()
+        }
+
         override fun onDescriptorWrite(gatt: BluetoothGatt?, descriptor: BluetoothGattDescriptor?, status: Int) {
+            if (gatt == null || gatt !== this@BluetoothLeManager.gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "Notifications enabled. Connection fully established.")
-                reconnectAttempts = 0
-                handler.post {
-                    listener?.onStatusUpdate(R.string.ble_status_notifications_enabled)
-                    listener?.onDeviceConnected()
-                }
-                requestProtocolVersion()
-                enableRealtimeSensorData()
+                notificationsReady(gatt)
             } else {
                 Log.e(TAG, "Descriptor write failed: $status")
+                notificationSetupTimeout?.let(handler::removeCallbacks)
+                notificationSetupTimeout = null
                 handler.post { listener?.onStatusUpdate(R.string.ble_status_notification_enable_failed, status) }
                 disconnect()
             }
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?, status: Int) {
-            handler.postDelayed({
+            handler.post {
+                if (gatt != null && gatt !== this@BluetoothLeManager.gatt) return@post
+                val completedCommand = currentCommand
+                commandTimeout?.let(handler::removeCallbacks)
+                commandTimeout = null
+                currentCommand = null
                 isCommandInProgress = false
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    processNextCommand()
-                } else {
+
+                if (status != BluetoothGatt.GATT_SUCCESS) {
                     Log.e(TAG, "Characteristic write failed: $status")
-                    handler.post { listener?.onStatusUpdate(R.string.ble_status_write_failed) }
                     commandQueue.clear()
+                    abortOta()
+                    listener?.onStatusUpdate(R.string.ble_status_write_failed)
+                    return@post
                 }
-            }, 150)
+
+                when (completedCommand?.firstOrNull()?.toInt()?.and(0xFF)) {
+                    0x50 -> queueNextOtaChunk()
+                    0x51 -> {
+                        otaBytesSent += (completedCommand.size - 1).coerceAtLeast(0)
+                        val total = otaFirmware?.size ?: 0
+                        if (total > 0) {
+                            listener?.onOtaProgressUpdate((otaBytesSent * 100L / total).toInt().coerceAtMost(99))
+                        }
+                        queueNextOtaChunk()
+                    }
+                    0x52 -> {
+                        listener?.onOtaProgressUpdate(100)
+                        abortOta()
+                        return@post
+                    }
+                }
+                processNextCommand()
+            }
         }
 
         @Deprecated("Used for Android versions prior to 13 (TIRAMISU)")
@@ -228,7 +380,14 @@ class BluetoothLeManager @Inject constructor(
                     }
                 }
                 0x80 -> { if (data.size > 1) handler.post { listener?.onBoxStatusUpdate(data[1]) } }
-                0x81 -> { if (data.size > 1) handler.post { listener?.onMedicationTaken(data[1].toInt()) } }
+                0x81 -> {
+                    val slot = data.getOrNull(1)?.toInt()?.and(0xFF)
+                    if (slot != null && slot in 1..8) {
+                        handler.post { listener?.onMedicationTaken(slot) }
+                    } else {
+                        Log.w(TAG, "Ignoring invalid reported slot: $slot")
+                    }
+                }
                 0x82 -> { handler.post { listener?.onTimeSyncAcknowledged() } }
                 0x83 -> {
                     if (data.size > 1) handler.post { listener?.onEngineeringModeUpdate(data[1].toInt() == 0x01) }
@@ -309,7 +468,7 @@ class BluetoothLeManager @Inject constructor(
     }
 
     private fun checkMedicationStability(temperature: Float, humidity: Float) {
-        CoroutineScope(Dispatchers.IO).launch {
+        ioScope.launch {
             val medications = repository.medicationList.first()
             for (med in medications) {
                 val minTemp = med.minTemp
@@ -331,6 +490,18 @@ class BluetoothLeManager @Inject constructor(
     }
 
     private fun sendStabilityWarningNotification(med: Medication, reason: String, value: Float) {
+        val now = System.currentTimeMillis()
+        val shouldNotify = synchronized(lastStabilityWarningAt) {
+            val previous = lastStabilityWarningAt[med.id] ?: 0L
+            if (now - previous < STABILITY_WARNING_INTERVAL_MILLIS) {
+                false
+            } else {
+                lastStabilityWarningAt[med.id] = now
+                true
+            }
+        }
+        if (!shouldNotify) return
+
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channelId = STABILITY_NOTIFICATION_CHANNEL_ID
         val channelName = context.getString(R.string.medication_stability_alert_channel_name)
@@ -370,71 +541,121 @@ class BluetoothLeManager @Inject constructor(
     }
 
     fun startScan() {
-        if (isScanning) return
-        handler.post { listener?.onStatusUpdate(R.string.ble_status_scanning) }
-        isScanning = true
-        handler.postDelayed({
-            if (isScanning) {
-                stopScan()
-                handler.post { listener?.onStatusUpdate(R.string.ble_status_scan_timeout) }
+        handler.post {
+            if (isScanning) return@post
+            val scanner = bluetoothAdapter?.bluetoothLeScanner
+            if (bluetoothAdapter?.isEnabled != true || scanner == null) {
+                listener?.onStatusUpdate(R.string.ble_status_scan_failed)
+                return@post
             }
-        }, 10000)
-        val scanSettings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        bluetoothAdapter?.bluetoothLeScanner?.startScan(null, scanSettings, scanCallback)
+            listener?.onStatusUpdate(R.string.ble_status_scanning)
+            isScanning = true
+            handler.postDelayed({
+                if (isScanning) {
+                    stopScan()
+                    listener?.onStatusUpdate(R.string.ble_status_scan_timeout)
+                }
+            }, 10000)
+            val scanSettings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+            scanner.startScan(null, scanSettings, scanCallback)
+        }
     }
 
     private fun stopScan() {
-        if (isScanning && bluetoothAdapter?.isEnabled == true) {
-            isScanning = false
+        if (!isScanning) return
+        isScanning = false
+        if (bluetoothAdapter?.isEnabled == true) {
             bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
         }
     }
 
     private fun connect(device: BluetoothDevice) {
-        shouldAutoReconnect = true
-        gatt = device.connectGatt(context, false, gattCallback)
+        handler.post {
+            shouldAutoReconnect = true
+            gatt?.close()
+            cleanupConnection()
+            gatt = device.connectGatt(context, false, gattCallback)
+        }
     }
 
     fun disconnect() {
-        shouldAutoReconnect = false
-        stopReconnectSequence()
-        gatt?.disconnect()
+        handler.post {
+            shouldAutoReconnect = false
+            stopReconnectSequence()
+            val activeGatt = gatt
+            if (activeGatt == null) {
+                cleanupConnection()
+            } else {
+                activeGatt.disconnect()
+            }
+        }
     }
 
     fun isConnected(): Boolean {
-        return gatt != null
+        return gatt != null && writeCharacteristic != null && notifyCharacteristic != null && notificationsEnabled
     }
 
     private fun sendCommand(command: ByteArray) {
         val hexString = command.joinToString("") { "%02x".format(it) }
         Log.d(TAG, "TX: $hexString")
-        commandQueue.add(command)
-        if (!isCommandInProgress) {
+        handler.post {
+            commandQueue.addLast(command)
             processNextCommand()
         }
     }
 
+    /** Must only be called on [handler]'s thread. */
     private fun processNextCommand() {
-        if (commandQueue.isEmpty() || gatt == null || writeCharacteristic == null) {
+        if (isCommandInProgress || commandQueue.isEmpty()) return
+        val activeGatt = gatt
+        val activeCharacteristic = writeCharacteristic
+        if (!notificationsEnabled || activeGatt == null || activeCharacteristic == null) return
+
+        val command = commandQueue.removeFirst()
+        currentCommand = command
+        isCommandInProgress = true
+
+        val writeStarted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            activeGatt.writeCharacteristic(
+                activeCharacteristic,
+                command,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            ) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                activeCharacteristic.value = command
+                activeCharacteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                activeGatt.writeCharacteristic(activeCharacteristic)
+            }
+        }
+
+        if (!writeStarted) {
+            Log.e(TAG, "BluetoothGatt rejected characteristic write")
+            currentCommand = null
             isCommandInProgress = false
+            commandQueue.clear()
+            abortOta()
+            listener?.onStatusUpdate(R.string.ble_status_write_failed)
             return
         }
-        val command = commandQueue.poll()
-        if (command != null) {
-            isCommandInProgress = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt?.writeCharacteristic(writeCharacteristic!!, command, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-            } else {
-                @Suppress("DEPRECATION")
-                run {
-                    writeCharacteristic?.value = command
-                    writeCharacteristic?.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    gatt?.writeCharacteristic(writeCharacteristic!!)
-                }
+
+        val expectedCommand = command
+        commandTimeout = Runnable {
+            if (isCommandInProgress && currentCommand === expectedCommand) {
+                Log.e(TAG, "Characteristic write timed out")
+                currentCommand = null
+                isCommandInProgress = false
+                commandQueue.clear()
+                abortOta()
+                listener?.onStatusUpdate(R.string.ble_status_write_failed)
+                // A timed-out GATT operation is not safe to reuse.  Disconnect
+                // and let the normal reconnect sequence establish a clean link.
+                activeGatt.disconnect()
             }
-        } else {
-             isCommandInProgress = false
-        }
+        }.also { handler.postDelayed(it, COMMAND_TIMEOUT_MILLIS) }
     }
 
     private fun startReconnectSequence() {
@@ -468,11 +689,44 @@ class BluetoothLeManager @Inject constructor(
     }
 
     private fun cleanupConnection() {
+        commandTimeout?.let(handler::removeCallbacks)
+        commandTimeout = null
+        notificationSetupTimeout?.let(handler::removeCallbacks)
+        notificationSetupTimeout = null
+        currentCommand = null
         gatt?.close()
         gatt = null
+        writeCharacteristic = null
+        notifyCharacteristic = null
+        notificationsEnabled = false
+        servicesDiscoveryStarted = false
         isCommandInProgress = false
         commandQueue.clear()
+        abortOta()
         protocolVersion = 1
+    }
+
+    /** Clear the in-memory OTA state without retaining a firmware image. */
+    private fun abortOta(clearQueue: Boolean = true) {
+        otaFirmware = null
+        otaOffset = 0
+        otaBytesSent = 0
+        otaInProgress = false
+        if (clearQueue) commandQueue.clear()
+    }
+
+    /** Queue exactly one next OTA packet; the write callback queues the next. */
+    private fun queueNextOtaChunk() {
+        val firmware = otaFirmware ?: return
+        if (!otaInProgress) return
+        if (otaOffset < firmware.size) {
+            val end = minOf(otaOffset + OTA_CHUNK_SIZE, firmware.size)
+            val chunk = byteArrayOf(0x51.toByte()) + firmware.copyOfRange(otaOffset, end)
+            otaOffset = end
+            commandQueue.addFirst(chunk)
+        } else {
+            commandQueue.addFirst(byteArrayOf(0x52.toByte()))
+        }
     }
 
     fun requestProtocolVersion() {
@@ -501,6 +755,12 @@ class BluetoothLeManager @Inject constructor(
     fun sendWifiCredentials(ssid: String, pass: String) {
         val ssidBytes = ssid.toByteArray(Charsets.UTF_8)
         val passBytes = pass.toByteArray(Charsets.UTF_8)
+        // The firmware uses one-byte lengths.  Reject malformed/oversized
+        // payloads instead of silently wrapping a length byte.
+        if (ssidBytes.isEmpty() || ssidBytes.size > 32 || passBytes.size > 64) {
+            handler.post { listener?.onStatusUpdate(R.string.ble_status_write_failed) }
+            return
+        }
         val command = ByteArray(3 + ssidBytes.size + passBytes.size)
         command[0] = 0x12.toByte()
         command[1] = ssidBytes.size.toByte()
@@ -528,6 +788,10 @@ class BluetoothLeManager @Inject constructor(
     }
 
     fun guidePillbox(slot: Int) {
+        if (slot !in 1..8) {
+            Log.w(TAG, "Ignoring invalid guide slot: $slot")
+            return
+        }
         val command = byteArrayOf(0x42.toByte(), slot.toByte())
         sendCommand(command)
         Log.d(TAG, "TX: Guide to slot #$slot")
@@ -545,28 +809,33 @@ class BluetoothLeManager @Inject constructor(
     }
 
     fun startOtaUpdate(firmware: ByteArray) {
-        val chunkSize = 16
-        val totalSize = firmware.size
-
-        // 發送開始指令，並附帶 4 字節的韌體總大小 (Little Endian)
-        val startCommand = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
-            .put(0x50.toByte())
-            .putInt(totalSize)
-            .array()
-        sendCommand(startCommand)
-
-        val chunks = firmware.asSequence().chunked(chunkSize).toList()
-        val totalChunks = chunks.size
-
-        chunks.forEachIndexed { index, chunk ->
-            val command = byteArrayOf(0x51.toByte()) + chunk.toByteArray()
-            sendCommand(command)
-
-            val progress = ((index + 1) * 100) / totalChunks
-            handler.post { listener?.onOtaProgressUpdate(progress) }
+        if (firmware.isEmpty() || firmware.size > Int.MAX_VALUE) {
+            handler.post { listener?.onStatusUpdate(R.string.ble_status_write_failed) }
+            return
         }
+        handler.post {
+            if (otaInProgress) return@post
+            if (!isConnected()) {
+                listener?.onStatusUpdate(R.string.ble_status_write_failed)
+                return@post
+            }
 
-        sendCommand(byteArrayOf(0x52.toByte())) // End OTA command
+            // Keep one image and at most one 16-byte packet in the command
+            // queue.  The previous implementation materialized every chunk and
+            // reported completion before any GATT write had succeeded.
+            otaFirmware = firmware
+            otaOffset = 0
+            otaBytesSent = 0
+            otaInProgress = true
+            listener?.onOtaProgressUpdate(0)
+
+            val startCommand = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+                .put(0x50.toByte())
+                .putInt(firmware.size)
+                .array()
+            commandQueue.addLast(startCommand)
+            processNextCommand()
+        }
     }
 
     fun requestStatus() {

@@ -28,6 +28,9 @@ class AlarmScheduler(private val context: Context) {
                 return@forEachIndexed
             }
 
+            val sourceCalendar = Calendar.getInstance().apply {
+                this.timeInMillis = timeInMillis
+            }
             val intent = Intent(context, AlarmReceiver::class.java).apply {
                 // requestCode is also the unique dose/notification identity.  A
                 // slot number is not unique when a medication has several doses.
@@ -38,6 +41,8 @@ class AlarmScheduler(private val context: Context) {
                 putExtra("medicationName", medication.name)
                 putExtra("dosage", medication.dosage)
                 putExtra("endDate", medication.endDate)
+                putExtra("alarmHour", sourceCalendar.get(Calendar.HOUR_OF_DAY))
+                putExtra("alarmMinute", sourceCalendar.get(Calendar.MINUTE))
             }
 
             val pendingIntent = PendingIntent.getBroadcast(

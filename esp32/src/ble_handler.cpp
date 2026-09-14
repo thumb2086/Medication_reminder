@@ -132,7 +132,7 @@ void handleCommand(uint8_t* data, size_t length) {
                 preferences.putString("pass", newPASS);
                 preferences.end();
                 startWiFiConnection();
-                sendTimeSyncAck();
+                sendWifiStatusReport(WIFI_STATUS_CONNECTING);
             }
             break;
         case CMD_SET_ENGINEERING_MODE:
@@ -470,6 +470,13 @@ void handleHistoricDataTransfer() {
     }
 }
 
+
+void sendWifiStatusReport(uint8_t status) {
+    if (!bleDeviceConnected || pDataEventCharacteristic == nullptr) return;
+    uint8_t packet[2] = {CMD_REPORT_WIFI_STATUS, status};
+    pDataEventCharacteristic->setValue(packet, 2);
+    pDataEventCharacteristic->notify();
+}
 
 void sendTimeSyncAck() {
     if (!bleDeviceConnected) return;

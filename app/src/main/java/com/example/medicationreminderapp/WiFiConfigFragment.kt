@@ -56,6 +56,7 @@ class WiFiConfigFragment : Fragment() {
     
     fun onWifiStatusUpdate(status: Int) {
         when (status) {
+            0 -> showConnectingUI()
             1 -> showSuccessUI()
             else -> showFailureUI()
         }

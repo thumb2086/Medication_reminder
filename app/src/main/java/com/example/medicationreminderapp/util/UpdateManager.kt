@@ -26,11 +26,16 @@ import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 class UpdateManager(private val context: Context) {
 
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
     private val gson = Gson()
     private val repoOwner = "thumb2086"
     private val repoName = "Medication_reminder"
@@ -77,95 +82,78 @@ class UpdateManager(private val context: Context) {
 
     private fun checkDynamicChannelUpdates(channel: String): UpdateInfo? {
         val jsonUrl = if (channel == BuildConfig.UPDATE_CHANNEL) {
-             try {
-                 BuildConfig.UPDATE_JSON_URL
-             } catch (_: NoSuchFieldError) {
-                 "https://$repoOwner.github.io/$repoName/update_$channel.json"
-             }
+            try {
+                BuildConfig.UPDATE_JSON_URL
+            } catch (_: NoSuchFieldError) {
+                "https://$repoOwner.github.io/$repoName/update_$channel.json"
+            }
         } else {
-             "https://$repoOwner.github.io/$repoName/update_$channel.json"
+            "https://$repoOwner.github.io/$repoName/update_$channel.json"
         }
-        
+
         Log.d("UpdateManager", "Fetching update config from: $jsonUrl")
-        
         val request = Request.Builder()
             .url(jsonUrl)
-            .cacheControl(CacheControl.FORCE_NETWORK) // Always fetch latest
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .build()
 
-        val response = client.newCall(request).execute()
-        if (!response.isSuccessful) {
-            Log.e("UpdateManager", "Failed to fetch channel config: ${response.code}")
-            return null
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                Log.e("UpdateManager", "Failed to fetch channel config: ${response.code}")
+                return@use null
+            }
+            val jsonStr = response.body?.string() ?: return@use null
+            val json = gson.fromJson(jsonStr, JsonObject::class.java) ?: return@use null
+            val latestVersionName = json.get("latestVersion")?.asString ?: return@use null
+            val downloadUrl = json.get("url")?.asString ?: return@use null
+            val releaseNotes = json.get("releaseNotes")?.asString.orEmpty()
+
+            val isStrictlyNewer = isNewerVersion(BuildConfig.VERSION_NAME, latestVersionName)
+            val currentSuffix = getAppIdSuffix()
+            val targetSuffix = when {
+                channel == "dev" -> ".dev"
+                channel.isNotEmpty() && channel != "main" -> ".nightly"
+                else -> ""
+            }
+            val isDifferentId = currentSuffix != targetSuffix
+            if (isStrictlyNewer) {
+                UpdateInfo(latestVersionName, downloadUrl, releaseNotes, true, true, isDifferentId)
+            } else {
+                null
+            }
         }
-
-        val responseBody = response.body
-        val jsonStr = responseBody.string()
-        val json = gson.fromJson(jsonStr, JsonObject::class.java)
-
-        val latestVersionName = json.get("latestVersion").asString
-        val downloadUrl = json.get("url").asString
-        val releaseNotes = json.get("releaseNotes").asString
-
-        val isStrictlyNewer = isNewerVersion(BuildConfig.VERSION_NAME, latestVersionName)
-        
-        val currentSuffix = getAppIdSuffix()
-        val targetSuffix = when {
-            channel == "dev" -> ".dev"
-            channel.isNotEmpty() && channel != "main" -> ".nightly"
-            else -> ""
-        }
-        val isDifferentId = currentSuffix != targetSuffix
-
-        if (isStrictlyNewer) {
-            return UpdateInfo(latestVersionName, downloadUrl, releaseNotes, true, true, isDifferentId)
-        }
-        
-        return null
     }
 
     private fun checkStableUpdates(): UpdateInfo? {
         val url = "https://api.github.com/repos/$repoOwner/$repoName/releases/latest"
         val request = Request.Builder().url(url).build()
 
-        val response = client.newCall(request).execute()
-        if (!response.isSuccessful) return null
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val jsonStr = response.body?.string() ?: return@use null
+            val json = gson.fromJson(jsonStr, JsonObject::class.java) ?: return@use null
+            val tagName = json.get("tag_name")?.asString ?: return@use null
+            val releaseNotes = json.get("body")?.asString.orEmpty()
+            val assets = json.getAsJsonArray("assets") ?: return@use null
+            val apkUrl = assets
+                .mapNotNull { element ->
+                    val asset = element.asJsonObject
+                    val name = asset.get("name")?.asString.orEmpty()
+                    asset.get("browser_download_url")?.asString
+                        ?.takeIf { name.endsWith(".apk", ignoreCase = true) }
+                }
+                .firstOrNull()
+                ?: return@use null
 
-        val responseBody = response.body
-        val jsonStr = responseBody.string()
-        val json = gson.fromJson(jsonStr, JsonObject::class.java)
-
-        val tagName = json.get("tag_name").asString
-        val releaseNotes = json.get("body").asString
-        
-        val assets = json.getAsJsonArray("assets")
-        if (assets.size() == 0) return null
-        
-        var apkUrl = ""
-        for (asset in assets) {
-            val assetObj = asset.asJsonObject
-            val name = assetObj.get("name").asString
-            if (name.endsWith(".apk")) {
-                apkUrl = assetObj.get("browser_download_url").asString
-                break
+            val remoteVersion = tagName.removePrefix("v")
+            val isStrictlyNewer = isNewerVersion(BuildConfig.VERSION_NAME, remoteVersion)
+            val isDifferentId = getAppIdSuffix().isNotEmpty()
+            if (isStrictlyNewer) {
+                UpdateInfo(remoteVersion, apkUrl, releaseNotes, false, true, isDifferentId)
+            } else {
+                null
             }
         }
-        
-        if (apkUrl.isEmpty()) return null
-
-        val remoteVersion = tagName.removePrefix("v")
-        val currentVersionNormalized = BuildConfig.VERSION_NAME
-
-        val isStrictlyNewer = isNewerVersion(currentVersionNormalized, remoteVersion)
-
-        val currentSuffix = getAppIdSuffix()
-        val targetSuffix = ""
-        val isDifferentId = currentSuffix != targetSuffix
-
-        if (isStrictlyNewer) {
-             return UpdateInfo(remoteVersion, apkUrl, releaseNotes, false, true, isDifferentId)
-        }
-        return null
     }
 
     private fun getAppIdSuffix(): String {

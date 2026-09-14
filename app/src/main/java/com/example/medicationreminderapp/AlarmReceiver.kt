@@ -17,6 +17,9 @@ class AlarmReceiver : BroadcastReceiver() {
         private const val PREFS_NAME = "medication_prefs"
 
         fun dosePreferenceKey(doseKey: Int): String = "medication_taken_$doseKey"
+        fun activeDoseKey(slotNumber: Int): String = "active_dose_slot_$slotNumber"
+        fun activeDoseTimestampKey(slotNumber: Int): String = "active_dose_time_$slotNumber"
+        fun activeDoseMedicationKey(slotNumber: Int): String = "active_dose_medication_$slotNumber"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -25,6 +28,7 @@ class AlarmReceiver : BroadcastReceiver() {
         val requestCode = intent.getIntExtra("requestCode", -1)
         val notificationId = intent.getIntExtra("notificationId", requestCode)
         val slotNumber = intent.getIntExtra("slotNumber", -1)
+        val medicationId = intent.getIntExtra("medicationId", -1)
         val endDate = intent.getLongExtra("endDate", Long.MAX_VALUE)
 
         if (requestCode < 0 || notificationId < 0) return
@@ -37,11 +41,29 @@ class AlarmReceiver : BroadcastReceiver() {
             putExtra("notification_id", notificationId)
             putExtra("requestCode", requestCode)
             putExtra("slotNumber", slotNumber)
+            putExtra("medicationId", medicationId)
         }
         val takenPendingIntent = PendingIntent.getBroadcast(
             context,
             requestCode,
             takenIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val snoozeIntent = Intent(context, SnoozeReceiver::class.java).apply {
+            putExtra("notificationId", notificationId)
+            putExtra("requestCode", requestCode)
+            putExtra("slotNumber", slotNumber)
+            putExtra("medicationId", medicationId)
+            putExtra("medicationName", medicationName)
+            putExtra("dosage", dosage)
+            putExtra("endDate", endDate)
+            putExtra("alarmHour", intent.getIntExtra("alarmHour", -1))
+            putExtra("alarmMinute", intent.getIntExtra("alarmMinute", -1))
+        }
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            snoozeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -52,11 +74,19 @@ class AlarmReceiver : BroadcastReceiver() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(false)
             .addAction(R.drawable.ic_launcher_foreground, "我已服用", takenPendingIntent)
+            .addAction(R.drawable.ic_launcher_foreground, context.getString(R.string.snooze_10_minutes), snoozePendingIntent)
             .build()
 
         notificationManager.notify(notificationId, notification)
 
-        scheduleMissedDoseCheck(context, requestCode, notificationId, medicationName)
+        scheduleMissedDoseCheck(
+            context = context,
+            doseKey = requestCode,
+            notificationId = notificationId,
+            medicationName = medicationName,
+            slotNumber = slotNumber,
+            medicationId = medicationId
+        )
         scheduleNextAlarm(context, intent, requestCode, endDate)
     }
 
@@ -64,7 +94,9 @@ class AlarmReceiver : BroadcastReceiver() {
         context: Context,
         doseKey: Int,
         notificationId: Int,
-        medicationName: String
+        medicationName: String,
+        slotNumber: Int,
+        medicationId: Int
     ) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val missedDoseIntent = Intent(context, MissedDoseCheckReceiver::class.java).apply {
@@ -72,6 +104,7 @@ class AlarmReceiver : BroadcastReceiver() {
             putExtra("requestCode", doseKey)
             putExtra("notificationId", notificationId)
             putExtra("medicationName", medicationName)
+            putExtra("slotNumber", slotNumber)
         }
         val missedDosePendingIntent = PendingIntent.getBroadcast(
             context,
@@ -82,7 +115,16 @@ class AlarmReceiver : BroadcastReceiver() {
 
         val checkTime = Calendar.getInstance().apply { add(Calendar.MINUTE, 30) }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            // The request code is reused on the next day; clear the previous
+            // processing marker before opening a new dose window.
+            remove("processed_dose_$doseKey")
+            remove("missed_dose_notified_$doseKey")
             putBoolean(dosePreferenceKey(doseKey), false)
+            if (slotNumber in 1..8) {
+                putInt(activeDoseKey(slotNumber), doseKey)
+                putLong(activeDoseTimestampKey(slotNumber), System.currentTimeMillis())
+                putInt(activeDoseMedicationKey(slotNumber), medicationId)
+            }
         }
         setAlarmSafely(alarmManager, checkTime.timeInMillis, missedDosePendingIntent)
     }
@@ -94,7 +136,15 @@ class AlarmReceiver : BroadcastReceiver() {
         endDate: Long
     ) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val nextAlarmTime = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+        val alarmHour = originalIntent.getIntExtra("alarmHour", -1)
+        val alarmMinute = originalIntent.getIntExtra("alarmMinute", -1)
+        val nextAlarmTime = Calendar.getInstance().apply {
+            add(Calendar.DAY_OF_YEAR, 1)
+            if (alarmHour in 0..23) set(Calendar.HOUR_OF_DAY, alarmHour)
+            if (alarmMinute in 0..59) set(Calendar.MINUTE, alarmMinute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
 
         // Do not keep rescheduling a medication after its configured end date.
         if (endDate != Long.MAX_VALUE && nextAlarmTime.timeInMillis > endOfDay(endDate).timeInMillis) {

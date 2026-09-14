@@ -2,9 +2,9 @@ package com.example.medicationreminderapp.widget
 
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
+import android.content.Intent
 
 class MedicationWidgetProvider : AppWidgetProvider() {
 
@@ -13,8 +13,17 @@ class MedicationWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        // Schedule a worker to update the widget
-        val workRequest = OneTimeWorkRequestBuilder<WidgetUpdateWorker>().build()
-        WorkManager.getInstance(context).enqueue(workRequest)
+        WidgetUpdateWorker.enqueue(context)
+    }
+
+    companion object {
+        /** Refresh all installed instances after Room data changes. */
+        fun requestUpdate(context: Context) {
+            val updateIntent = Intent(context, MedicationWidgetProvider::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                component = ComponentName(context, MedicationWidgetProvider::class.java)
+            }
+            context.sendBroadcast(updateIntent)
+        }
     }
 }

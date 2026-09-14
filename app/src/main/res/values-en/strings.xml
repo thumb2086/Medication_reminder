@@ -362,4 +362,9 @@
     <string name="medication_stability_alert_channel_description">Alerts when medication storage conditions are out of the safe range</string>
     <string name="medication_stability_alert_title">Medication Stability Alert: %s</string>
     <string name="medication_stability_alert_text">%s: Current value is %.1f</string>
+    <string name="snooze_10_minutes">Snooze 10 minutes</string>
+    <string name="medication_save_failed">Unable to save medication data. Please try again.</string>
+    <string name="medication_amount_invalid">The total medication amount is out of range.</string>
+    <string name="firmware_file_invalid">The firmware file could not be read or is too large.</string>
+    <string name="firmware_update_failed">Firmware update failed. Check the pillbox connection and try again.</string>
 </resources>

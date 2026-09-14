@@ -1,8 +1,11 @@
 package com.example.medicationreminderapp
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.RingtoneManager
@@ -20,8 +23,11 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.*
 import javax.inject.Inject
@@ -45,7 +51,8 @@ class AppRepository @Inject constructor(
     private val _dailyStatusMap = MutableStateFlow<Map<String, Int>>(emptyMap())
     val dailyStatusMap: StateFlow<Map<String, Int>> = _dailyStatusMap.asStateFlow()
 
-    private val _takenRecords = MutableStateFlow<List<MedicationTakenRecord>>(emptyList())
+    /** All taken records are kept in Room, not only records for the last slot used. */
+    private val _takenRecords = MutableStateFlow<List<TakenRecordEntity>>(emptyList())
 
     private val _complianceRate = MutableStateFlow(0f)
     val complianceRate: StateFlow<Float> = _complianceRate.asStateFlow()
@@ -61,8 +68,15 @@ class AppRepository @Inject constructor(
 
     private val sharedPreferences: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
-    private val scope = CoroutineScope(Dispatchers.IO) // Repository scope for IO operations
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val medicationMutationMutex = Mutex()
     private val migrationReady = CompletableDeferred<Unit>()
+    private val doseDeduplicationWindowMs = 2 * 60 * 1000L
+    private val activeDoseWindowMs = 30 * 60 * 1000L
+    private val lastProcessedSlotPrefix = "last_processed_slot_"
+    private val processedDosePrefix = "processed_dose_"
+    private val maxRealtimeSensorPoints = 720
+    private val maxHistoricSensorPoints = 4_800
 
     init {
         scope.launch {
@@ -76,122 +90,93 @@ class AppRepository @Inject constructor(
         // Now, the repository's data streams are powered by Room's Flows.
         medicationDao.getAllMedications().onEach { entities ->
             _medicationList.value = entities.map { it.toDomainModel() }
-            updateDailyStatusMap() // Update map whenever medication list changes
+            updateDailyStatusMap()
         }.launchIn(scope)
 
-        // This part needs adjustment based on how records are fetched.
-        // For simplicity, we'll manually refresh records when needed for now.
+        // Keep the complete history live.  Loading only the last medication's
+        // records made the calendar, report, and compliance rate change whenever
+        // a different slot was acknowledged.
+        takenRecordDao.getAllRecords().onEach { records ->
+            _takenRecords.value = records
+            updateDailyStatusMap()
+        }.launchIn(scope)
     }
 
     suspend fun getComplianceDataForTimeframe(timeframe: Timeframe): List<ComplianceDataPoint> {
+        migrationReady.await()
         val allMedications = medicationDao.getAllMedications().first().map { it.toDomainModel() }
-        val results = mutableListOf<ComplianceDataPoint>()
 
-        val calendar = Calendar.getInstance()
-        calendar.set(Calendar.HOUR_OF_DAY, 0)
-        calendar.set(Calendar.MINUTE, 0)
-        calendar.set(Calendar.SECOND, 0)
-        calendar.set(Calendar.MILLISECOND, 0)
-        val todayStart = calendar.timeInMillis
+        suspend fun buildPoint(dayStarts: List<Long>, label: String): ComplianceDataPoint {
+            if (dayStarts.isEmpty()) return ComplianceDataPoint(label, 0f)
+
+            val periodStart = dayStarts.first()
+            val periodEnd = endOfDay(dayStarts.last())
+            val records = takenRecordDao.getRecordsBetween(periodStart, periodEnd)
+            val expected = dayStarts.sumOf { day -> expectedDosesForDay(allMedications, day) }
+            val taken = dayStarts.sumOf { day ->
+                takenDosesForDay(records, allMedications, day)
+            }
+            val rate = if (expected == 0) {
+                0f
+            } else {
+                // A duplicate callback must not produce a rate above 100%.
+                (taken.toFloat() / expected.toFloat()).coerceIn(0f, 1f) * 100f
+            }
+            return ComplianceDataPoint(label, rate)
+        }
+
+        val today = startOfDay(System.currentTimeMillis())
+        val results = mutableListOf<ComplianceDataPoint>()
 
         when (timeframe) {
             Timeframe.WEEKLY -> {
-                // Last 7 days, including today
-                for (i in 6 downTo 0) { // 6 = 7 days ago, 0 = today
-                    calendar.timeInMillis = todayStart
-                    calendar.add(Calendar.DAY_OF_YEAR, -i)
-                    val dayStart = calendar.timeInMillis
-                    calendar.add(Calendar.DAY_OF_YEAR, 1)
-                    calendar.add(Calendar.MILLISECOND, -1)
-                    val dayEnd = calendar.timeInMillis
-
-                    val dayTakenRecords = takenRecordDao.getRecordsBetween(dayStart, dayEnd)
-                    var totalExpectedDoses = 0
-                    allMedications.forEach { med ->
-                        if (dayStart >= med.startDate && dayEnd <= med.endDate) {
-                            totalExpectedDoses += med.times.size
-                        }
-                    }
-
-                    val compliance = if (totalExpectedDoses > 0) {
-                        dayTakenRecords.size.toFloat() / totalExpectedDoses.toFloat()
-                    } else {
-                        0f
-                    }
+                for (i in 6 downTo 0) {
+                    val day = Calendar.getInstance().apply {
+                        timeInMillis = today
+                        add(Calendar.DAY_OF_YEAR, -i)
+                    }.timeInMillis
+                    val dayStart = startOfDay(day)
                     val label = SimpleDateFormat("EEE", Locale.getDefault()).format(Date(dayStart))
-                    results.add(ComplianceDataPoint(label, compliance * 100)) // Percentage
+                    results += buildPoint(listOf(dayStart), label)
                 }
             }
+
             Timeframe.MONTHLY -> {
-                // Last 4 weeks
-                for (i in 3 downTo 0) { // 3 = 4 weeks ago, 0 = last week
-                    calendar.timeInMillis = todayStart
-                    calendar.add(Calendar.WEEK_OF_YEAR, -i)
-                    calendar.set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY)
-                    val weekStart = calendar.timeInMillis
-                    calendar.add(Calendar.WEEK_OF_YEAR, 1)
-                    calendar.add(Calendar.MILLISECOND, -1)
-                    val weekEnd = calendar.timeInMillis
-
-                    val weekTakenRecords = takenRecordDao.getRecordsBetween(weekStart, weekEnd)
-                    var totalExpectedDoses = 0
-                    // Iterate through each day of the week to calculate expected doses
-                    val tempCal = Calendar.getInstance()
-                    var currentDay = weekStart
-                    while (currentDay <= weekEnd) {
-                        tempCal.timeInMillis = currentDay
-                        allMedications.forEach { med ->
-                            if (currentDay >= med.startDate && currentDay <= med.endDate) {
-                                totalExpectedDoses += med.times.size
-                            }
+                for (i in 3 downTo 0) {
+                    val weekStart = Calendar.getInstance().apply {
+                        timeInMillis = today
+                        add(Calendar.WEEK_OF_YEAR, -i)
+                        set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY)
+                    }
+                    val dayStarts = dayStartsBetween(
+                        startOfDay(weekStart.timeInMillis),
+                        startOfDay(weekStart.timeInMillis).let { start ->
+                            Calendar.getInstance().apply {
+                                timeInMillis = start
+                                add(Calendar.DAY_OF_YEAR, 6)
+                            }.timeInMillis
                         }
-                        tempCal.add(Calendar.DAY_OF_YEAR, 1)
-                        currentDay = tempCal.timeInMillis
-                    }
-
-                    val compliance = if (totalExpectedDoses > 0) {
-                        weekTakenRecords.size.toFloat() / totalExpectedDoses.toFloat()
-                    } else {
-                        0f
-                    }
-                    val label = "Week ${4 - i}"
-                    results.add(ComplianceDataPoint(label, compliance * 100)) // Percentage
+                    )
+                    results += buildPoint(dayStarts, "Week ${4 - i}")
                 }
             }
+
             Timeframe.QUARTERLY -> {
-                // Last 3 months
-                for (i in 2 downTo 0) { // 2 = 3 months ago, 0 = last month
-                    calendar.timeInMillis = todayStart
-                    calendar.add(Calendar.MONTH, -i)
-                    calendar.set(Calendar.DAY_OF_MONTH, 1)
-                    val monthStart = calendar.timeInMillis
-                    calendar.add(Calendar.MONTH, 1)
-                    calendar.add(Calendar.MILLISECOND, -1)
-                    val monthEnd = calendar.timeInMillis
-
-                    val monthTakenRecords = takenRecordDao.getRecordsBetween(monthStart, monthEnd)
-                    var totalExpectedDoses = 0
-                    // Iterate through each day of the month to calculate expected doses
-                    val tempCal = Calendar.getInstance()
-                    var currentDay = monthStart
-                    while (currentDay <= monthEnd) {
-                        tempCal.timeInMillis = currentDay
-                        allMedications.forEach { med ->
-                            if (currentDay >= med.startDate && currentDay <= med.endDate) {
-                                totalExpectedDoses += med.times.size
-                            }
-                        }
-                        tempCal.add(Calendar.DAY_OF_YEAR, 1)
-                        currentDay = tempCal.timeInMillis
+                for (i in 2 downTo 0) {
+                    val monthStart = Calendar.getInstance().apply {
+                        timeInMillis = today
+                        add(Calendar.MONTH, -i)
+                        set(Calendar.DAY_OF_MONTH, 1)
                     }
-
-                    val compliance = if (totalExpectedDoses > 0) {
-                        monthTakenRecords.size.toFloat() / totalExpectedDoses.toFloat()
-                    } else {
-                        0f
+                    val monthEnd = Calendar.getInstance().apply {
+                        timeInMillis = monthStart.timeInMillis
+                        add(Calendar.MONTH, 1)
+                        add(Calendar.DAY_OF_YEAR, -1)
                     }
-                    val label = SimpleDateFormat("MMM", Locale.getDefault()).format(Date(monthStart))
-                    results.add(ComplianceDataPoint(label, compliance * 100)) // Percentage
+                    val monthStartMillis = startOfDay(monthStart.timeInMillis)
+                    val dayStarts = dayStartsBetween(monthStartMillis, startOfDay(monthEnd.timeInMillis))
+                    val label = SimpleDateFormat("MMM", Locale.getDefault()).format(Date(monthStartMillis))
+                    results += buildPoint(dayStarts, label)
                 }
             }
         }
@@ -199,9 +184,64 @@ class AppRepository @Inject constructor(
         return results
     }
 
+    private fun startOfDay(timestamp: Long): Long = Calendar.getInstance().apply {
+        timeInMillis = timestamp
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    private fun endOfDay(timestamp: Long): Long = Calendar.getInstance().apply {
+        timeInMillis = timestamp
+        set(Calendar.HOUR_OF_DAY, 23)
+        set(Calendar.MINUTE, 59)
+        set(Calendar.SECOND, 59)
+        set(Calendar.MILLISECOND, 999)
+    }.timeInMillis
+
+    private fun dayStartsBetween(startTimestamp: Long, endTimestamp: Long): List<Long> {
+        val day = Calendar.getInstance().apply { timeInMillis = startOfDay(startTimestamp) }
+        val lastDay = startOfDay(endTimestamp)
+        val days = mutableListOf<Long>()
+        while (day.timeInMillis <= lastDay) {
+            days += day.timeInMillis
+            day.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return days
+    }
+
+    private fun medicationAppliesOnDay(medication: Medication, dayStart: Long): Boolean {
+        val normalizedDay = startOfDay(dayStart)
+        return normalizedDay >= startOfDay(medication.startDate) &&
+            normalizedDay <= startOfDay(medication.endDate)
+    }
+
+    private fun expectedDosesForDay(medications: List<Medication>, dayStart: Long): Int =
+        medications.filter { medicationAppliesOnDay(it, dayStart) }.sumOf { it.times.size }
+
+    private fun takenDosesForDay(
+        records: List<TakenRecordEntity>,
+        medications: List<Medication>,
+        dayStart: Long
+    ): Int {
+        val dayEnd = endOfDay(dayStart)
+        return records.count { record ->
+            record.takenTimestamp in dayStart..dayEnd &&
+                medications.any { medication ->
+                    medication.id == record.medicationId && medicationAppliesOnDay(medication, dayStart)
+                }
+        }
+    }
+
     private fun MedicationEntity.toDomainModel(): Medication {
         val type = object : TypeToken<Map<Int, Long>>() {}.type
-        val timesMap: Map<Int, Long> = gson.fromJson(this.times, type)
+        val timesMap: Map<Int, Long> = try {
+            gson.fromJson(this.times, type) ?: emptyMap()
+        } catch (exception: Exception) {
+            Log.e("AppRepository", "Invalid medication time data for id=$id", exception)
+            emptyMap()
+        }
         return Medication(
             id = this.id,
             name = this.name,
@@ -250,43 +290,165 @@ class AppRepository @Inject constructor(
         return medicationDao.getAllMedications().first().map { it.toDomainModel() }
     }
 
-    fun addMedications(newMedications: List<Medication>) {
-         scope.launch {
-            newMedications.forEach { medication ->
-                medicationDao.insertMedication(medication.toEntity())
+    /** Persist first, then let the caller schedule the IDs Room actually assigned. */
+    suspend fun addMedications(newMedications: List<Medication>): List<Medication> {
+        migrationReady.await()
+        return medicationMutationMutex.withLock {
+            val saved = newMedications.map { medication ->
+                val entity = medication.toEntity().let {
+                    // New medications must use Room's auto-generated primary key.
+                    // Reusing a random UI ID made request-code collisions possible.
+                    if (medication.id <= 0) it.copy(id = 0) else it
+                }
+                val insertedId = medicationDao.insertMedication(entity).toInt()
+                medication.copy(id = if (insertedId > 0) insertedId else entity.id)
             }
+            requestWidgetUpdate()
+            saved
         }
     }
 
-    fun updateMedication(updatedMed: Medication) {
-        scope.launch {
-            medicationDao.updateMedication(updatedMed.toEntity())
+    /** Preserve pills already consumed when an existing reminder is edited. */
+    suspend fun updateMedication(updatedMed: Medication): Medication {
+        migrationReady.await()
+        return medicationMutationMutex.withLock {
+            val existing = medicationDao.getMedicationById(updatedMed.id)
+                ?: throw IllegalStateException("Medication ${updatedMed.id} no longer exists")
+            val consumedPills = (existing.totalPills - existing.remainingPills).coerceAtLeast(0)
+            val totalPills = updatedMed.totalPills.coerceAtLeast(0)
+            val adjustedRemaining = (totalPills - consumedPills)
+                .coerceIn(0, totalPills)
+            val saved = updatedMed.copy(
+                totalPills = totalPills,
+                remainingPills = adjustedRemaining
+            )
+            medicationDao.updateMedication(saved.toEntity())
+            requestWidgetUpdate()
+            saved
         }
     }
 
-    fun deleteMedication(medToDelete: Medication) {
-        scope.launch {
+    suspend fun deleteMedication(medToDelete: Medication) {
+        migrationReady.await()
+        medicationMutationMutex.withLock {
             medicationDao.deleteMedicationById(medToDelete.id)
+            requestWidgetUpdate()
         }
     }
 
-    fun processMedicationTaken(slotNumber: Int) {
-        scope.launch {
-            val medication = _medicationList.value.firstOrNull { it.slotNumber == slotNumber }
-            medication?.let {
-                if (it.remainingPills > 0) {
-                    val updatedMed = it.copy(remainingPills = it.remainingPills - 1)
-                    medicationDao.updateMedication(updatedMed.toEntity())
-                    takenRecordDao.insertTakenRecord(TakenRecordEntity(medicationId = it.id, takenTimestamp = System.currentTimeMillis()))
+    /**
+     * Process both physical-box and notification acknowledgements through one
+     * serialized path.  The short per-slot window prevents the same dose being
+     * decremented once for each source when both callbacks arrive together.
+     */
+    suspend fun processMedicationTaken(
+        slotNumber: Int,
+        doseKey: Int? = null,
+        medicationId: Int? = null
+    ) {
+        if (slotNumber !in 1..8) return
+        migrationReady.await()
+        medicationMutationMutex.withLock {
+            val now = System.currentTimeMillis()
+            val preferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val activeDoseKey = AlarmReceiver.activeDoseKey(slotNumber)
+            val activeDoseAtKey = AlarmReceiver.activeDoseTimestampKey(slotNumber)
+            val activeDoseMedicationKey = AlarmReceiver.activeDoseMedicationKey(slotNumber)
+            val activeDose = if (doseKey == null) {
+                val candidate = preferences.getInt(activeDoseKey, -1)
+                val startedAt = preferences.getLong(activeDoseAtKey, 0L)
+                candidate.takeIf {
+                    candidate >= 0 && now >= startedAt && now - startedAt <= activeDoseWindowMs
+                }
+            } else {
+                doseKey
+            }
+            val activeDoseIsCurrent = activeDose != null &&
+                preferences.getInt(activeDoseKey, -1) == activeDose
+            val processedDoseKey = activeDose?.let { "$processedDosePrefix$it" }
+            if (processedDoseKey != null && preferences.getBoolean(processedDoseKey, false)) {
+                return@withLock
+            }
 
-                    if (updatedMed.remainingPills <= updatedMed.reminderThreshold) {
-                        sendLowStockNotification(updatedMed)
-                    }
-
-                    // Refresh taken records manually after adding a new one
-                    loadTakenRecordsForDateRange(it.id)
+            // A physical button report without a currently active Android
+            // notification has no dose identity, so retain a short slot-level
+            // guard for duplicate BLE reports. Identified notification doses use
+            // their own key and are not blocked by another dose in the same slot.
+            if (activeDose == null) {
+                val lastProcessedKey = "$lastProcessedSlotPrefix$slotNumber"
+                val lastProcessed = preferences.getLong(lastProcessedKey, 0L)
+                if (lastProcessed > 0L && now - lastProcessed < doseDeduplicationWindowMs) {
+                    return@withLock
                 }
             }
+
+            val medicationEntity = medicationDao.getMedicationBySlotNumber(slotNumber)
+                ?: return@withLock
+            val expectedMedicationId = medicationId
+                ?: activeDose?.let {
+                    preferences.getInt(activeDoseMedicationKey, -1).takeIf { id -> id >= 0 }
+                }
+            if (expectedMedicationId != null && medicationEntity.id != expectedMedicationId) {
+                return@withLock
+            }
+            if (medicationEntity.remainingPills <= 0) return@withLock
+
+            val updatedEntity = medicationEntity.copy(
+                remainingPills = medicationEntity.remainingPills - 1
+            )
+            medicationDao.updateMedication(updatedEntity)
+            takenRecordDao.insertTakenRecord(
+                TakenRecordEntity(
+                    medicationId = medicationEntity.id,
+                    takenTimestamp = now
+                )
+            )
+
+            preferences.edit {
+                putLong("$lastProcessedSlotPrefix$slotNumber", now)
+                if (processedDoseKey != null) putBoolean(processedDoseKey, true)
+                if (activeDoseIsCurrent) {
+                    remove(activeDoseKey)
+                    remove(activeDoseAtKey)
+                    remove(activeDoseMedicationKey)
+                }
+            }
+
+            activeDose?.let { processedKey ->
+                clearDoseNotification(processedKey)
+            }
+
+            val updatedMedication = updatedEntity.toDomainModel()
+            if (updatedMedication.remainingPills <= updatedMedication.reminderThreshold) {
+                sendLowStockNotification(updatedMedication)
+            }
+            requestWidgetUpdate()
+        }
+    }
+
+    private fun clearDoseNotification(doseKey: Int) {
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.cancel(doseKey)
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val missedDoseIntent = Intent(context, MissedDoseCheckReceiver::class.java)
+        val missedDosePendingIntent = PendingIntent.getBroadcast(
+            context,
+            doseKey + AlarmReceiver.MISSED_DOSE_CHECK_REQUEST_CODE_OFFSET,
+            missedDoseIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (missedDosePendingIntent != null) {
+            alarmManager.cancel(missedDosePendingIntent)
+            missedDosePendingIntent.cancel()
+        }
+    }
+
+    private fun requestWidgetUpdate() {
+        try {
+            com.example.medicationreminderapp.widget.MedicationWidgetProvider.requestUpdate(context)
+        } catch (exception: Exception) {
+            Log.w("AppRepository", "Unable to request widget refresh", exception)
         }
     }
 
@@ -315,101 +477,65 @@ class AppRepository @Inject constructor(
         notificationManager.notify(medication.id, notification)
     }
     
-    private suspend fun loadTakenRecordsForDateRange(medicationId: Int) {
-        val records = takenRecordDao.getRecordsForMedication(medicationId).first()
-        _takenRecords.value = records.map { MedicationTakenRecord(it.takenTimestamp) }
-        updateDailyStatusMap()
-    }
-
-
     private fun updateDailyStatusMap() {
-        val statusMap = mutableMapOf<String, Int>()
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        val calendar = Calendar.getInstance()
-
         val medications = _medicationList.value
         val records = _takenRecords.value
-
         if (medications.isEmpty()) {
             _dailyStatusMap.value = emptyMap()
-            updateComplianceRate(emptyMap())
+            updateComplianceRate()
             return
         }
 
-        val minStartDate = medications.minOf { it.startDate }
-        val maxEndDate = medications.maxOf { it.endDate }
+        val firstDay = startOfDay(medications.minOf { it.startDate })
+        val lastDay = startOfDay(medications.maxOf { it.endDate })
+        val today = startOfDay(System.currentTimeMillis())
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val statusMap = mutableMapOf<String, Int>()
 
-        calendar.timeInMillis = minStartDate
-        val endDateCalendar = Calendar.getInstance()
-        endDateCalendar.timeInMillis = maxEndDate
-
-        val today = Calendar.getInstance()
-        today.set(Calendar.HOUR_OF_DAY, 23)
-        today.set(Calendar.MINUTE, 59)
-        today.set(Calendar.SECOND, 59)
-
-        while (calendar.before(endDateCalendar) || isSameDay(calendar, endDateCalendar)) {
-            val date = calendar.time
-            val dateStr = sdf.format(date)
-            val dateTimestamp = date.time
-
-            val medsForThisDay = medications.filter { dateTimestamp >= it.startDate && dateTimestamp <= it.endDate }
-
-            if (medsForThisDay.isEmpty()) {
-                statusMap[dateStr] = STATUS_NOT_APPLICABLE
-            } else {
-                val totalDosesForDay = medsForThisDay.sumOf { it.times.size }
-                val takenDosesForDay = records.count {
-                    val recordCal = Calendar.getInstance()
-                    recordCal.timeInMillis = it.timestamp
-                    isSameDay(recordCal, calendar)
-                }
-
-                statusMap[dateStr] = when {
-                    takenDosesForDay == 0 && calendar.before(today) -> STATUS_NONE_TAKEN
-                    takenDosesForDay < totalDosesForDay && calendar.before(today) -> STATUS_PARTIALLY_TAKEN
-                    takenDosesForDay >= totalDosesForDay -> STATUS_ALL_TAKEN
-                    else -> STATUS_NOT_APPLICABLE // For future dates
-                }
+        dayStartsBetween(firstDay, lastDay).forEach { dayStart ->
+            val expected = expectedDosesForDay(medications, dayStart)
+            val taken = takenDosesForDay(records, medications, dayStart)
+            val status = when {
+                expected == 0 -> STATUS_NOT_APPLICABLE
+                taken >= expected -> STATUS_ALL_TAKEN
+                dayStart < today && taken == 0 -> STATUS_NONE_TAKEN
+                dayStart < today -> STATUS_PARTIALLY_TAKEN
+                // Today's unfinished doses are pending, rather than already
+                // missed.  Future days have the same no-dot representation.
+                else -> STATUS_NOT_APPLICABLE
             }
-            calendar.add(Calendar.DAY_OF_YEAR, 1)
+            statusMap[dateFormat.format(Date(dayStart))] = status
         }
+
         _dailyStatusMap.value = statusMap
-        updateComplianceRate(statusMap)
+        updateComplianceRate()
     }
 
-    private fun isSameDay(cal1: Calendar, cal2: Calendar): Boolean {
-        return cal1.get(Calendar.YEAR) == cal2.get(Calendar.YEAR) &&
-               cal1.get(Calendar.DAY_OF_YEAR) == cal2.get(Calendar.DAY_OF_YEAR)
-    }
-
-    private fun updateComplianceRate(status: Map<String, Int>) {
-        val calendar = Calendar.getInstance()
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        var takenCount = 0
-        var applicableDays = 0
-
-        repeat(30) {
-            val dateStr = sdf.format(calendar.time)
-            when (status[dateStr]) {
-                STATUS_ALL_TAKEN -> {
-                    takenCount++
-                    applicableDays++
-                }
-                STATUS_PARTIALLY_TAKEN, STATUS_NONE_TAKEN -> {
-                    applicableDays++
-                }
-            }
-            calendar.add(Calendar.DAY_OF_YEAR, -1)
+    private fun updateComplianceRate() {
+        val medications = _medicationList.value
+        if (medications.isEmpty()) {
+            _complianceRate.value = 0f
+            return
         }
 
-        _complianceRate.value = if (applicableDays > 0) {
-            takenCount.toFloat() / applicableDays.toFloat()
-        } else {
+        val today = startOfDay(System.currentTimeMillis())
+        val firstDay = Calendar.getInstance().apply {
+            timeInMillis = today
+            add(Calendar.DAY_OF_YEAR, -29)
+        }.timeInMillis
+        val records = _takenRecords.value
+        var expected = 0
+        var taken = 0
+        dayStartsBetween(firstDay, today).forEach { dayStart ->
+            expected += expectedDosesForDay(medications, dayStart)
+            taken += takenDosesForDay(records, medications, dayStart)
+        }
+        _complianceRate.value = if (expected == 0) {
             0f
+        } else {
+            (taken.toFloat() / expected.toFloat()).coerceIn(0f, 1f)
         }
     }
-
 
     // --- Sensor Data Management ---
 
@@ -424,11 +550,16 @@ class AppRepository @Inject constructor(
         val currentList = _historicSensorData.value.toMutableList()
         currentList.add(newDataPoint)
         currentList.sortBy { it.timestamp }
+        if (currentList.size > maxRealtimeSensorPoints) {
+            currentList.subList(0, currentList.size - maxRealtimeSensorPoints).clear()
+        }
         _historicSensorData.value = currentList
     }
     
     fun bufferHistoricData(timestamp: Long, temperature: Float, humidity: Float) {
-        historicDataBuffer.add(SensorDataPoint(timestamp, temperature, humidity))
+        if (historicDataBuffer.size < maxHistoricSensorPoints) {
+            historicDataBuffer.add(SensorDataPoint(timestamp, temperature, humidity))
+        }
     }
 
     fun commitHistoricDataBuffer() {
@@ -444,44 +575,71 @@ class AppRepository @Inject constructor(
     // --- Persistence & Migration ---
 
     private suspend fun checkAndMigrateData() {
-        val isMigrationDone = sharedPreferences.getBoolean(KEY_MIGRATION_DONE, false)
-        if (!isMigrationDone) {
-            Log.i("AppRepository", "Starting data migration from SharedPreferences to Room.")
+        if (sharedPreferences.getBoolean(KEY_MIGRATION_DONE, false)) return
 
-            // Migrate Medications
-            val medJson = sharedPreferences.getString(KEY_MEDICATION_DATA, null)
-            if (medJson != null) {
-                try {
-                    val oldMeds: List<Medication> = gson.fromJson(medJson, object : TypeToken<List<Medication>>() {}.type)
-                    oldMeds.forEach { medication ->
-                        medicationDao.insertMedication(medication.toEntity())
+        Log.i("AppRepository", "Starting data migration from SharedPreferences to Room.")
+        var migrationSucceeded = true
+
+        val medJson = sharedPreferences.getString(KEY_MEDICATION_DATA, null)
+        if (!medJson.isNullOrBlank()) {
+            try {
+                val oldMeds: List<Medication> = gson.fromJson(
+                    medJson,
+                    object : TypeToken<List<Medication>>() {}.type
+                ) ?: emptyList()
+                oldMeds.forEach { medicationDao.insertMedication(it.toEntity()) }
+                Log.i("AppRepository", "Migrated ${oldMeds.size} medications.")
+            } catch (exception: Exception) {
+                migrationSucceeded = false
+                Log.e("AppRepository", "Failed to migrate old medication data.", exception)
+            }
+        }
+
+        val recordsJson = sharedPreferences.getString(KEY_TAKEN_RECORDS, null)
+        if (!recordsJson.isNullOrBlank()) {
+            try {
+                val oldRecords: List<MedicationTakenRecord> = gson.fromJson(
+                    recordsJson,
+                    object : TypeToken<List<MedicationTakenRecord>>() {}.type
+                ) ?: emptyList()
+                val migratedMedications = medicationDao.getAllMedications()
+                    .first()
+                    .map { it.toDomainModel() }
+                var migratedRecords = 0
+                oldRecords.forEach { record ->
+                    val medication = migratedMedications.firstOrNull {
+                        record.timestamp in startOfDay(it.startDate)..endOfDay(it.endDate)
                     }
-                    Log.i("AppRepository", "Migrated ${oldMeds.size} medications.")
-                } catch (e: JsonSyntaxException) {
-                    Log.e("AppRepository", "Failed to parse old medication data during migration.", e)
+                    if (medication != null && record.timestamp > 0L &&
+                        takenRecordDao.findRecord(medication.id, record.timestamp) == null
+                    ) {
+                        takenRecordDao.insertTakenRecord(
+                            TakenRecordEntity(
+                                medicationId = medication.id,
+                                takenTimestamp = record.timestamp
+                            )
+                        )
+                        migratedRecords++
+                    }
                 }
+                Log.i(
+                    "AppRepository",
+                    "Migrated $migratedRecords/${oldRecords.size} taken records by active date range."
+                )
+            } catch (exception: Exception) {
+                migrationSucceeded = false
+                Log.e("AppRepository", "Failed to migrate old taken-record data.", exception)
             }
+        }
 
-            // Migrate Taken Records
-            val recordsJson = sharedPreferences.getString(KEY_TAKEN_RECORDS, null)
-            if (recordsJson != null) {
-                try {
-                    val oldRecords: List<MedicationTakenRecord> = gson.fromJson(recordsJson, object : TypeToken<List<MedicationTakenRecord>>() {}.type)
-                    // This is tricky because old records don't have a medication ID.
-                    // We will skip migrating records for simplicity.
-                    Log.w("AppRepository", "Skipping migration of ${oldRecords.size} taken records due to missing medication ID.")
-                } catch (e: JsonSyntaxException) {
-                     Log.e("AppRepository", "Failed to parse old taken records during migration.", e)
-                }
-            }
-
-            sharedPreferences.edit {
-                putBoolean(KEY_MIGRATION_DONE, true)
-                // Optionally, remove old data after successful migration
-                // remove(KEY_MEDICATION_DATA)
-                // remove(KEY_TAKEN_RECORDS)
-            }
+        // Mark the one-time migration only after both passes succeeded.  Room's
+        // REPLACE/IGNORE policies make a retry safe if the process is killed
+        // before this write.
+        if (migrationSucceeded) {
+            sharedPreferences.edit { putBoolean(KEY_MIGRATION_DONE, true) }
             Log.i("AppRepository", "Data migration finished.")
+        } else {
+            Log.w("AppRepository", "Data migration will be retried on next startup.")
         }
     }
 

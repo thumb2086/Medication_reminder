@@ -24,7 +24,12 @@ class MissedDoseCheckReceiver : BroadcastReceiver() {
         val prefs = context.getSharedPreferences("medication_prefs", Context.MODE_PRIVATE)
         val isTaken = prefs.getBoolean(AlarmReceiver.dosePreferenceKey(doseKey), false)
 
-        if (!isTaken) {
+        val missedNotificationKey = "missed_dose_notified_$doseKey"
+        val alreadyNotified = prefs.getBoolean(missedNotificationKey, false)
+        if (!isTaken && !alreadyNotified) {
+            // Set the marker before dispatching SMS so a repeated broadcast
+            // cannot send the same missed-dose alert twice.
+            prefs.edit { putBoolean(missedNotificationKey, true) }
             val forwardingNumber = prefs.getString("forwarding_contact_number", null)
             if (!forwardingNumber.isNullOrBlank() &&
                 ContextCompat.checkSelfPermission(
@@ -43,6 +48,17 @@ class MissedDoseCheckReceiver : BroadcastReceiver() {
             }
         }
 
-        prefs.edit { remove(AlarmReceiver.dosePreferenceKey(doseKey)) }
+        val activeSlot = intent.getIntExtra("slotNumber", -1)
+        val activeDoseMatches = activeSlot in 1..8 &&
+            prefs.getInt(AlarmReceiver.activeDoseKey(activeSlot), -1) == doseKey
+        prefs.edit {
+            remove(AlarmReceiver.dosePreferenceKey(doseKey))
+            putBoolean(missedNotificationKey, true)
+            if (activeDoseMatches) {
+                remove(AlarmReceiver.activeDoseKey(activeSlot))
+                remove(AlarmReceiver.activeDoseTimestampKey(activeSlot))
+                remove(AlarmReceiver.activeDoseMedicationKey(activeSlot))
+            }
+        }
     }
 }

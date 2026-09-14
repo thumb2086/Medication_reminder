@@ -11,6 +11,7 @@ void sendSensorDataReport();
 void sendRealtimeSensorData();
 void sendHistoricDataEnd();
 void sendTimeSyncAck();
+void sendWifiStatusReport(uint8_t status);
 void sendErrorReport(uint8_t errorCode);
 void handleHistoricDataTransfer();
 void handleRealtimeData();

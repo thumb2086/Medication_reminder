@@ -62,8 +62,10 @@ class SettingsFragment : PreferenceFragmentCompat(), SharedPreferences.OnSharedP
                 if (cursor.moveToFirst()) {
                     val nameIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                     val numberIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                    val name = cursor.getString(nameIndex)
-                    val number = cursor.getString(numberIndex)
+                    if (nameIndex < 0 || numberIndex < 0) return@use
+                    val name = cursor.getString(nameIndex).orEmpty()
+                    val number = cursor.getString(numberIndex).orEmpty()
+                    if (number.isBlank()) return@use
 
                     preferenceManager.sharedPreferences?.edit {
                         putString("forwarding_contact_name", name)
@@ -76,14 +78,6 @@ class SettingsFragment : PreferenceFragmentCompat(), SharedPreferences.OnSharedP
                     }
                 }
             }
-        }
-    }
-
-    private val requestReadContactsPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted: Boolean ->
-        if (isGranted) {
-            launchContactPicker()
-        } else {
-            Toast.makeText(requireContext(), "Permission denied to read contacts", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -157,31 +151,33 @@ class SettingsFragment : PreferenceFragmentCompat(), SharedPreferences.OnSharedP
                     .url("https://api.github.com/repos/thumb2086/Medication_reminder/releases?per_page=100")
                     .build()
 
-                val response = client.newCall(request).execute()
-                if (response.isSuccessful) {
-                    val jsonStr = response.body.string()
-                    val gson = Gson()
-                    val releases = gson.fromJson(jsonStr, JsonArray::class.java)
-                    
-                    val remoteChannels = mutableSetOf<String>()
-                    val regex = Regex(".*-nightly-(.+)-\\d+")
-                    
-                    releases.forEach { element ->
-                        val release = element.asJsonObject
-                        val tagName = release.get("tag_name").asString
-                        if (tagName.startsWith("nightly-")) {
-                            val channelName = tagName.removePrefix("nightly-")
-                            remoteChannels.add(channelName)
-                        } else {
-                            val match = regex.find(tagName)
-                            if (match != null) {
-                                remoteChannels.add(match.groupValues[1])
+                client.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val jsonStr = response.body?.string() ?: return@use
+                        val gson = Gson()
+                        val releases = gson.fromJson(jsonStr, JsonArray::class.java) ?: return@use
+
+                        val remoteChannels = mutableSetOf<String>()
+                        val regex = Regex(".*-nightly-(.+)-\\d+")
+
+                        releases.forEach { element ->
+                            val release = element.asJsonObject
+                            val tagName = release.get("tag_name")?.asString ?: return@forEach
+                            val channelName = if (tagName.startsWith("nightly-")) {
+                                tagName.removePrefix("nightly-")
+                            } else {
+                                regex.find(tagName)?.groupValues?.getOrNull(1)
+                            }
+                            if (!channelName.isNullOrBlank() && channelName.matches(Regex("[A-Za-z0-9.-]+"))) {
+                                remoteChannels.add(channelName)
                             }
                         }
-                    }
 
-                    withContext(Dispatchers.Main) {
-                        updateChannelList(listPref, remoteChannels)
+                        withContext(Dispatchers.Main) {
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                                updateChannelList(listPref, remoteChannels)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -217,11 +213,12 @@ class SettingsFragment : PreferenceFragmentCompat(), SharedPreferences.OnSharedP
         
         listPref.summary = listPref.entry ?: getString(R.string.update_channel_summary, listPref.value)
 
-        if (currentChannel.isNotEmpty() && currentChannel != "main" && currentChannel != "dev" && !remoteChannels.contains(currentChannel)) {
+        val selectedChannel = listPref.value
+        if (selectedChannel.isNotEmpty() && selectedChannel != "main" && selectedChannel != "dev" && !remoteChannels.contains(selectedChannel)) {
             if (isAdded && view != null && !hasShownInvalidChannelWarning) {
                 AlertDialog.Builder(requireContext())
                     .setTitle(getString(R.string.update_channel_invalid_title))
-                    .setMessage(getString(R.string.update_channel_invalid_message, currentChannel))
+                    .setMessage(getString(R.string.update_channel_invalid_message, selectedChannel))
                     .setPositiveButton(android.R.string.ok, null)
                     .show()
                 hasShownInvalidChannelWarning = true
@@ -287,17 +284,10 @@ class SettingsFragment : PreferenceFragmentCompat(), SharedPreferences.OnSharedP
                 true
             }
             "forwarding_contact" -> {
-                when {
-                    ContextCompat.checkSelfPermission(
-                        requireContext(),
-                        Manifest.permission.READ_CONTACTS
-                    ) == PackageManager.PERMISSION_GRANTED -> {
-                        launchContactPicker()
-                    }
-                    else -> {
-                        requestReadContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
-                    }
-                }
+                // ACTION_PICK grants temporary read access to the selected
+                // phone row; requesting READ_CONTACTS here was not declared in
+                // the manifest and made the picker fail on modern Android.
+                launchContactPicker()
                 true
             }
             else -> super.onPreferenceTreeClick(preference)

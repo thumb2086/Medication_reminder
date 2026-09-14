@@ -6,11 +6,14 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.edit
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
@@ -23,7 +26,8 @@ class MedicationTakenReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val notificationId = intent.getIntExtra("notification_id", -1)
         val doseKey = intent.getIntExtra("requestCode", notificationId)
-        val slotNumber = intent.getIntExtra("slotNumber", notificationId)
+        val slotNumber = intent.getIntExtra("slotNumber", -1)
+        val medicationId = intent.getIntExtra("medicationId", -1)
 
         if (notificationId < 0 || doseKey < 0) return
 
@@ -33,16 +37,23 @@ class MedicationTakenReceiver : BroadcastReceiver() {
         )
         val repository = hiltEntryPoint.getAppRepository()
 
-        // Track this dose, not the compartment.  A medication can have several
-        // daily doses and an earlier missed-dose check must not be cleared by a
-        // later dose from the same slot.
-        val prefs = context.getSharedPreferences("medication_prefs", Context.MODE_PRIVATE)
-        prefs.edit {
-            putBoolean(AlarmReceiver.dosePreferenceKey(doseKey), true)
-        }
-
-        if (slotNumber >= 1) {
-            repository.processMedicationTaken(slotNumber)
+        // Pass the dose key into the repository.  It atomically performs the
+        // duplicate check and inventory update under its Room mutation lock;
+        // pre-marking the preference here would make the repository skip the
+        // actual inventory decrement on every notification tap.
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                if (slotNumber in 1..8) {
+                    repository.processMedicationTaken(
+                        slotNumber = slotNumber,
+                        doseKey = doseKey,
+                        medicationId = medicationId.takeIf { it >= 0 }
+                    )
+                }
+            } finally {
+                pendingResult.finish()
+            }
         }
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -64,4 +75,5 @@ class MedicationTakenReceiver : BroadcastReceiver() {
             missedDosePendingIntent.cancel()
         }
     }
+
 }

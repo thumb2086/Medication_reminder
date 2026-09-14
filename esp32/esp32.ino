@@ -209,6 +209,12 @@ void loop() {
     // starve BLE/Wi-Fi.  handleAlarm() updates the strip only on a state change.
     checkAlarm();
     handleAlarm();
+    if (isAlarmRinging) {
+        // Do not perform DHT, SPIFFS, HTTP/NTP, display, or history work while
+        // the reminder is active.  Returning immediately keeps the alarm path
+        // independent from all potentially blocking services.
+        return;
+    }
 
     handleWiFiConnection();
     handleHistoricDataTransfer();

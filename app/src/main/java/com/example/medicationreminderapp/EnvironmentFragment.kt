@@ -176,6 +176,7 @@ class EnvironmentFragment : Fragment() {
                         } else {
                             binding.lineChart.visibility = View.GONE
                             binding.notConnectedTextView.visibility = View.VISIBLE
+                            binding.swipeRefreshLayout.isRefreshing = false
                             clearChartData()
                         }
                     }
@@ -195,8 +196,8 @@ class EnvironmentFragment : Fragment() {
                 }
 
                 launch {
-                    viewModel.bleStatus.collect {
-                        if (it.toString() == getString(R.string.historic_data_sync_complete) && binding.swipeRefreshLayout.isRefreshing) {
+                    viewModel.bleStatus.collect { statusResId ->
+                        if (statusResId == R.string.historic_data_sync_complete && binding.swipeRefreshLayout.isRefreshing) {
                             binding.swipeRefreshLayout.isRefreshing = false
                         }
                     }

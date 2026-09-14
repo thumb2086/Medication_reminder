@@ -34,7 +34,9 @@ class MedicationListAdapter : ListAdapter<Medication, MedicationListAdapter.Medi
             val times = medication.times.values.sorted().joinToString { timeFormat.format(Date(it)) }
             val context = binding.root.context
             binding.medicationDetailsTextView.text = context.getString(R.string.medication_list_item_details, medication.slotNumber, times)
-            binding.colorIndicator.setBackgroundColor(medication.color.toColorInt())
+            val color = runCatching { medication.color.toColorInt() }
+                .getOrDefault(android.graphics.Color.WHITE)
+            binding.colorIndicator.setBackgroundColor(color)
         }
     }
 }

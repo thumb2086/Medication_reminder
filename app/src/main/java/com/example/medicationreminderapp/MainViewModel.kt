@@ -5,11 +5,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.medicationreminderapp.util.SingleLiveEvent
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -122,26 +125,61 @@ class MainViewModel @Inject constructor(
         repository.commitHistoricDataBuffer()
     }
 
-    fun addMedications(newMedications: List<Medication>) {
+    fun addMedications(
+        newMedications: List<Medication>,
+        onSaved: (List<Medication>) -> Unit = {},
+        onError: () -> Unit = {}
+    ) {
         viewModelScope.launch {
-            repository.addMedications(newMedications)
+            try {
+                val saved = repository.addMedications(newMedications)
+                withContext(Dispatchers.Main.immediate) { onSaved(saved) }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main.immediate) { onError() }
+            }
         }
     }
 
-    fun updateMedication(updatedMed: Medication) {
+    fun updateMedication(
+        updatedMed: Medication,
+        onSaved: (Medication) -> Unit = {},
+        onError: () -> Unit = {}
+    ) {
         viewModelScope.launch {
-            repository.updateMedication(updatedMed)
+            try {
+                val saved = repository.updateMedication(updatedMed)
+                withContext(Dispatchers.Main.immediate) { onSaved(saved) }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main.immediate) { onError() }
+            }
         }
     }
 
-    fun deleteMedication(medToDelete: Medication) {
+    fun deleteMedication(
+        medToDelete: Medication,
+        onDeleted: () -> Unit = {},
+        onError: () -> Unit = {}
+    ) {
         viewModelScope.launch {
-            repository.deleteMedication(medToDelete)
+            try {
+                repository.deleteMedication(medToDelete)
+                withContext(Dispatchers.Main.immediate) { onDeleted() }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main.immediate) { onError() }
+            }
         }
     }
 
     fun processMedicationTaken(slotNumber: Int) {
-        repository.processMedicationTaken(slotNumber)
+        viewModelScope.launch {
+            repository.processMedicationTaken(slotNumber)
+        }
     }
 
     // Enum to represent BLE actions requested by the ViewModel

@@ -12,6 +12,12 @@ interface TakenRecordDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertTakenRecord(record: TakenRecordEntity)
 
+    @Query("SELECT * FROM taken_records ORDER BY taken_timestamp ASC")
+    fun getAllRecords(): Flow<List<TakenRecordEntity>>
+
+    @Query("SELECT * FROM taken_records WHERE medication_id = :medicationId AND taken_timestamp = :timestamp LIMIT 1")
+    suspend fun findRecord(medicationId: Int, timestamp: Long): TakenRecordEntity?
+
     @Query("SELECT * FROM taken_records WHERE medication_id = :medicationId")
     fun getRecordsForMedication(medicationId: Int): Flow<List<TakenRecordEntity>>
 
