@@ -1,7 +1,8 @@
 
 #include "globals.h"
+#include "display.h"
 #include <time.h>
-#include <WiFi.h> // <--- Added this include
+#include <WiFi.h>
 
 // Pre-declare functions from other modules that are used here
 void loadHistoryWindow(int offset);

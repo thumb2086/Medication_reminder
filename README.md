@@ -22,7 +22,7 @@ A smart medication reminder application integrated with an ESP32-based smart pil
 *   **Unified UI:** Consistent button styles across the app for a more cohesive user experience.
 *   **Engineering Mode:** toggle hardware engineering mode directly from the app for diagnostics.
 *   **Wi-Fi Configuration:** Configure the ESP32's Wi-Fi credentials directly from the app via BLE. The interface is now enhanced with Material Design visuals, input validation, and clear instructions.
-*   **Alarm System:** Set up to 4 alarms on the ESP32 pillbox for standalone reminders.
+*   **Alarm System:** Set up to 8 compartment alarms on the ESP32 pillbox for standalone reminders.
 *   **Interactive Charts:** View temperature and humidity trends with interactive line charts, supporting pan, zoom, and data point inspection.
 *   **In-App Updates:** Automatically checks for updates from GitHub Releases.
     *   **Selectable Channels:** Users can choose between **Stable**, **Dev**, or browse **Active Development Branches** directly in the App Settings.
@@ -42,7 +42,7 @@ A smart medication reminder application integrated with an ESP32-based smart pil
 
 ## ESP32 Firmware
 
-The ESP32 firmware is designed for a modular and maintainable architecture, with all major components separated into individual files in the `esp32/src/` directory.
+The ESP32 firmware is designed for a modular and maintainable architecture, with all major components separated into individual files in the `esp32/src/` directory. Wi-Fi credentials are provisioned through the app; `OPENWEATHER_API_KEY` and `OTA_PASSWORD` must be supplied as private build flags when those optional services are needed.
 
 ### Core Modules
 *   **`main.ino`**: The main entry point that orchestrates the different modules.
@@ -71,7 +71,7 @@ The firmware is configured with a specific pinout for ESP32-C6 boards. **Warning
 | DHT Sensor | 1 | Left Side Pin, DHT11 Temp/Humid |
 | Buzzer 1 | 4 | Left Side Pin |
 | Buzzer 2 | 5 | Left Side Pin |
-| Servo Motor | 8 | ESP32-C6 compatible (LEDC) |
+| Servo Motor | 0 | ESP32-C6 compatible (LEDC) |
 | WS2812 LED Strip| 15 | |
 
 ## Bluetooth Low Energy Protocol
@@ -95,7 +95,7 @@ The communication between the App and the ESP32 Smart Pillbox relies on a custom
 | **Get Env Data** | `0x30` | None | Single request for current temperature/humidity (Returns `0x90`). |
 | **Get Historic Data** | `0x31` | None | Requests stored environmental history (Returns series of `0x91`, ends with `0x92`). |
 | **Subscribe Realtime** | `0x32` | None | Enables automatic pushing of environmental data. |
-| **Set Alarm** | `0x41` | `Slot(1B)`, `Hour(1B)`, `Minute(1B)`, `Enable(1B)` | Sets a hardware alarm. `Slot`: 0-3, `Enable`: 1/0. |
+| **Set Alarm** | `0x41` | `Slot(1B)`, `Hour(1B)`, `Minute(1B)`, `Enable(1B)` | Sets the alarm for a pillbox compartment. `Slot`: 1-8, `Enable`: 1/0. The complete packet is 5 bytes including the opcode. |
 | **Guide Pillbox** | `0x42` | `Slot(1B)` | Rotates the pillbox to the specified slot (1-8). |
 
 ### Response Reference (ESP32 -> App)

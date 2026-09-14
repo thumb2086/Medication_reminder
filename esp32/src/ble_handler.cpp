@@ -18,7 +18,12 @@ class MyServerCallbacks: public BLEServerCallbacks {
     void onDisconnect(BLEServer* pServer) {
         bleDeviceConnected = false;
         isRealtimeEnabled = false;
-        isBleOtaInProgress = false; // <--- 新增: 如果中途斷線，終止 OTA
+        if (isBleOtaInProgress) {
+            // Do not leave a half-written image open after a disconnect.
+            Update.abort();
+            isBleOtaInProgress = false;
+            otaBytesReceived = 0;
+        }
         Serial.println("DEBUG: BLE Client Disconnected");
         BLEDevice::startAdvertising();
     }
@@ -64,7 +69,7 @@ void handleCommand(uint8_t* data, size_t length) {
         case CMD_PROTOCOL_VERSION:
             if (length == 1) {
                 Serial.println("DEBUG: CMD_PROTOCOL_VERSION received.");
-                uint8_t packet[2] = {CMD_REPORT_PROTO_VER, 2};
+                uint8_t packet[2] = {CMD_REPORT_PROTO_VER, 3};
                 pDataEventCharacteristic->setValue(packet, 2);
                 pDataEventCharacteristic->notify();
             }
@@ -72,31 +77,62 @@ void handleCommand(uint8_t* data, size_t length) {
         case CMD_TIME_SYNC:
             if (length == 7) {
                 Serial.println("DEBUG: CMD_TIME_SYNC received.");
-                tm timeinfo;
-                timeinfo.tm_year = data[1] + 100; timeinfo.tm_mon  = data[2] - 1; timeinfo.tm_mday = data[3];
-                timeinfo.tm_hour = data[4]; timeinfo.tm_min  = data[5]; timeinfo.tm_sec  = data[6];
+                tm timeinfo{};
+                timeinfo.tm_year = data[1] + 100;
+                timeinfo.tm_mon  = data[2] - 1;
+                timeinfo.tm_mday = data[3];
+                timeinfo.tm_hour = data[4];
+                timeinfo.tm_min  = data[5];
+                timeinfo.tm_sec  = data[6];
+                timeinfo.tm_isdst = -1;
+                // The packet contains local time from Android.  Ensure mktime
+                // uses the same UTC+8 zone even when Wi-Fi/NTP is unavailable.
+                setenv("TZ", "GMT-8", 1);
+                tzset();
                 time_t t = mktime(&timeinfo);
-                timeval tv = {t, 0};
-                settimeofday(&tv, nullptr);
-                syncIconStartTime = millis();
-                sendTimeSyncAck();
+                if (t != static_cast<time_t>(-1)) {
+                    timeval tv = {t, 0};
+                    settimeofday(&tv, nullptr);
+                    for (uint8_t i = 0; i < MAX_ALARM_SLOTS; ++i) {
+                        lastAlarmTriggerMinute[i] = 0;
+                    }
+                    syncIconStartTime = millis();
+                    sendTimeSyncAck();
+                } else {
+                    sendErrorReport(0x05); // Invalid time payload
+                }
             }
             break;
         case CMD_WIFI_CREDENTIALS:
-            if (length >= 3) {
-                uint8_t ssidLen = data[1];
-                uint8_t passLen = data[2 + ssidLen];
-                if (length == 3 + ssidLen + passLen) {
-                    String newSSID = String((char*)&data[2], ssidLen);
-                    String newPASS = String((char*)&data[3 + ssidLen], passLen);
-                    Serial.printf("DEBUG: CMD_WIFI_CREDENTIALS received. SSID: %s\n", newSSID.c_str());
-                    preferences.begin("wifi", false);
-                    preferences.putString("ssid", newSSID);
-                    preferences.putString("pass", newPASS);
-                    preferences.end();
-                    startWiFiConnection();
-                    sendTimeSyncAck();
+            if (length < 3) {
+                sendErrorReport(0x05);
+                break;
+            }
+            {
+                const size_t ssidLen = data[1];
+                // Check the SSID length before using it as an index.  BLE is an
+                // untrusted input and the old code could read past the packet.
+                if (ssidLen > length - 3) {
+                    sendErrorReport(0x05);
+                    break;
                 }
+                const size_t passLengthIndex = 2 + ssidLen;
+                const size_t passLen = data[passLengthIndex];
+                if (passLen > length - passLengthIndex - 1 ||
+                    length != passLengthIndex + 1 + passLen) {
+                    sendErrorReport(0x05);
+                    break;
+                }
+
+                String newSSID = String((char*)&data[2], ssidLen);
+                String newPASS = String((char*)&data[passLengthIndex + 1], passLen);
+                Serial.printf("DEBUG: CMD_WIFI_CREDENTIALS received. SSID: %s\n", newSSID.c_str());
+                preferences.begin("wifi", false);
+                preferences.putString("ssid", newSSID);
+                preferences.putString("pass", newPASS);
+                preferences.end();
+                startWiFiConnection();
+                sendTimeSyncAck();
             }
             break;
         case CMD_SET_ENGINEERING_MODE:
@@ -120,23 +156,45 @@ void handleCommand(uint8_t* data, size_t length) {
             }
             break;
         case CMD_SET_ALARM:
-            if (length >= 4) {
-                uint8_t newHour = data[1];
-                uint8_t newMinute = data[2];
-                bool newEnabled = (data[3] != 0);
-                if (newHour < 24 && newMinute < 60) {
-                    alarmHour = newHour;
-                    alarmMinute = newMinute;
-                    alarmEnabled = newEnabled;
-                    preferences.begin("medbox-meta", false);
-                    preferences.putUChar("alarmH", alarmHour);
-                    preferences.putUChar("alarmM", alarmMinute);
-                    preferences.putBool("alarmOn", alarmEnabled);
-                    preferences.end();
-                    Serial.printf("DEBUG: Alarm set to %02d:%02d, Enabled: %d\n", alarmHour, alarmMinute, alarmEnabled);
-                }
+            // Packet layout is: 0x41, slot(1..8), hour, minute, enable.
+            // The previous firmware parsed data[1] as the hour, so the Android
+            // packet [opcode, slot, hour, minute, enable] was always corrupted.
+            if (length != 5) {
+                sendErrorReport(0x05);
+                break;
             }
-            sendTimeSyncAck();
+            {
+                const uint8_t slot = data[1];
+                const uint8_t newHour = data[2];
+                const uint8_t newMinute = data[3];
+                const bool newEnabled = data[4] != 0;
+                if (slot < 1 || slot > MAX_ALARM_SLOTS ||
+                    newHour >= 24 || newMinute >= 60) {
+                    sendErrorReport(0x05);
+                    break;
+                }
+
+                const uint8_t index = slot - 1;
+                alarmHours[index] = newHour;
+                alarmMinutes[index] = newMinute;
+                alarmEnabled[index] = newEnabled;
+                lastAlarmTriggerMinute[index] = 0;
+
+                char hourKey[9];
+                char minuteKey[9];
+                char enabledKey[9];
+                snprintf(hourKey, sizeof(hourKey), "alarmH%u", slot);
+                snprintf(minuteKey, sizeof(minuteKey), "alarmM%u", slot);
+                snprintf(enabledKey, sizeof(enabledKey), "alarmE%u", slot);
+                preferences.begin("medbox-meta", false);
+                preferences.putUChar(hourKey, newHour);
+                preferences.putUChar(minuteKey, newMinute);
+                preferences.putBool(enabledKey, newEnabled);
+                preferences.end();
+                Serial.printf("DEBUG: Alarm slot %u set to %02u:%02u, Enabled: %d\n",
+                              slot, newHour, newMinute, newEnabled);
+                sendTimeSyncAck();
+            }
             break;
         case CMD_GUIDE_PILLBOX:
             if (length == 2) {
@@ -177,68 +235,84 @@ void handleCommand(uint8_t* data, size_t length) {
         // ===== 新增的 BLE OTA 處理邏輯 Start =====
         // =======================================
         case CMD_OTA_START: {
-            if (length < 5) {
-                Serial.println("ERROR: CMD_OTA_START packet too short!");
+            if (length != 5) {
+                Serial.println("ERROR: CMD_OTA_START packet has invalid length!");
                 sendErrorReport(0x05); // Length error
                 break;
             }
-            // 從封包中解析韌體總大小 (4 bytes, little-endian)
-            otaTotalSize = (data[4] << 24) | (data[3] << 16) | (data[2] << 8) | data[1];
-            otaBytesReceived = 0;
-            
-            Serial.printf("DEBUG: CMD_OTA_START received. Total size: %u bytes\n", otaTotalSize);
+            if (isBleOtaInProgress) {
+                Update.abort();
+                isBleOtaInProgress = false;
+            }
 
-            // Display OTA message on screen
+            // Firmware size is an unsigned 32-bit little-endian value.
+            otaTotalSize = static_cast<size_t>(data[1]) |
+                           (static_cast<size_t>(data[2]) << 8) |
+                           (static_cast<size_t>(data[3]) << 16) |
+                           (static_cast<size_t>(data[4]) << 24);
+            otaBytesReceived = 0;
+            if (otaTotalSize == 0) {
+                Serial.println("ERROR: OTA image size is zero.");
+                sendErrorReport(0x05);
+                break;
+            }
+
+            Serial.printf("DEBUG: CMD_OTA_START received. Total size: %u bytes\n", otaTotalSize);
+            if (!Update.begin(otaTotalSize)) {
+                Serial.println("ERROR: Not enough space to begin OTA");
+                Update.printError(Serial);
+                sendErrorReport(0x04); // Access error / insufficient space
+                break;
+            }
+
             u8g2.clearBuffer();
             u8g2.setFont(u8g2_font_ncenB10_tr);
             u8g2.drawStr((128 - u8g2.getStrWidth("BLE OTA"))/2, 20, "BLE OTA");
             u8g2.setFont(u8g2_font_ncenB08_tr);
             u8g2.drawStr((128 - u8g2.getStrWidth("Receiving..."))/2, 40, "Receiving...");
             u8g2.sendBuffer();
-
-            if (Update.begin(otaTotalSize)) {
-                isBleOtaInProgress = true;
-                otaStartTime = millis();
-                Serial.println("DEBUG: OTA Update process started.");
-            } else {
-                Serial.println("ERROR: Not enough space to begin OTA");
-                Update.printError(Serial);
-                sendErrorReport(0x04); // Access error / insufficient space
-            }
+            isBleOtaInProgress = true;
+            otaStartTime = millis();
+            Serial.println("DEBUG: OTA Update process started.");
             break;
         }
 
         case CMD_OTA_DATA: {
-            if (!isBleOtaInProgress) {
-                Serial.println("ERROR: CMD_OTA_DATA received without START.");
+            if (!isBleOtaInProgress || length <= 1) {
+                Serial.println("ERROR: Invalid OTA data sequence.");
                 sendErrorReport(0x03); // Unknown command / wrong sequence
                 break;
             }
-            
-            size_t chunkSize = length - 1;
-            
-            if (chunkSize > 0) {
-                size_t bytesWritten = Update.write(&data[1], chunkSize);
-                if (bytesWritten == chunkSize) {
-                    otaBytesReceived += bytesWritten;
-                    // Update progress on screen
-                    int progress = (int)((otaBytesReceived * 100) / otaTotalSize);
-                    u8g2.drawBox(0, 50, 128, 10);
-                    u8g2.setDrawColor(0); // color 0 for the text
-                    char progressStr[5];
-                    sprintf(progressStr, "%d%%", progress);
-                    u8g2.drawStr((128 - u8g2.getStrWidth(progressStr))/2, 60, progressStr);
-                    u8g2.setDrawColor(1); // Back to default
-                    u8g2.drawBox(2, 52, (124 * progress) / 100, 6);
-                    u8g2.sendBuffer();
 
-                } else {
-                    Serial.println("ERROR: OTA data write failed!");
-                    Update.printError(Serial);
-                    isBleOtaInProgress = false;
-                    sendErrorReport(0x04); // Access error
-                }
+            const size_t chunkSize = length - 1;
+            if (chunkSize > otaTotalSize - otaBytesReceived) {
+                Serial.println("ERROR: OTA data exceeds declared image size.");
+                Update.abort();
+                isBleOtaInProgress = false;
+                sendErrorReport(0x05);
+                break;
             }
+
+            const size_t bytesWritten = Update.write(&data[1], chunkSize);
+            if (bytesWritten != chunkSize) {
+                Serial.println("ERROR: OTA data write failed!");
+                Update.printError(Serial);
+                Update.abort();
+                isBleOtaInProgress = false;
+                sendErrorReport(0x04); // Access error
+                break;
+            }
+
+            otaBytesReceived += bytesWritten;
+            const int progress = min(100, static_cast<int>((otaBytesReceived * 100) / otaTotalSize));
+            u8g2.drawBox(0, 50, 128, 10);
+            u8g2.setDrawColor(0);
+            char progressStr[8];
+            snprintf(progressStr, sizeof(progressStr), "%d%%", progress);
+            u8g2.drawStr((128 - u8g2.getStrWidth(progressStr))/2, 60, progressStr);
+            u8g2.setDrawColor(1);
+            u8g2.drawBox(2, 52, (124 * progress) / 100, 6);
+            u8g2.sendBuffer();
             break;
         }
 
@@ -248,31 +322,29 @@ void handleCommand(uint8_t* data, size_t length) {
                 sendErrorReport(0x03); // Unknown command / wrong sequence
                 break;
             }
-            
-            Serial.printf("DEBUG: CMD_OTA_END received. Total bytes received: %u\n", otaBytesReceived);
 
-            if (Update.end(true)) { 
-                Serial.printf("SUCCESS: OTA Update successful in %lu ms. Rebooting...\n", millis() - otaStartTime);
-                u8g2.clearBuffer();
-                u8g2.setFont(u8g2_font_ncenB08_tr);
-                u8g2.drawStr((128 - u8g2.getStrWidth("Update OK!"))/2, 20, "Update OK!");
-                u8g2.drawStr((128 - u8g2.getStrWidth("Rebooting..."))/2, 40, "Rebooting...");
-                u8g2.sendBuffer();
-                delay(2000);
-                ESP.restart();
-            } else {
-                Serial.println("ERROR: OTA Update failed!");
+            Serial.printf("DEBUG: CMD_OTA_END received. Total bytes received: %u\n", otaBytesReceived);
+            if (otaBytesReceived != otaTotalSize || !Update.end(true)) {
+                Serial.println("ERROR: OTA Update failed or image was truncated!");
                 Update.printError(Serial);
+                Update.abort();
                 isBleOtaInProgress = false;
                 u8g2.clearBuffer();
                 u8g2.setFont(u8g2_font_ncenB08_tr);
                 u8g2.drawStr((128 - u8g2.getStrWidth("Update Failed!"))/2, 38, "Update Failed!");
                 u8g2.sendBuffer();
-                delay(3000);
-                // Optionally restart or return to main screen
-                // ESP.restart(); 
-                sendErrorReport(0x04); 
+                sendErrorReport(0x04);
+                break;
             }
+
+            isBleOtaInProgress = false;
+            Serial.printf("SUCCESS: OTA Update successful in %lu ms. Rebooting...\n", millis() - otaStartTime);
+            u8g2.clearBuffer();
+            u8g2.setFont(u8g2_font_ncenB08_tr);
+            u8g2.drawStr((128 - u8g2.getStrWidth("Update OK!"))/2, 20, "Update OK!");
+            u8g2.drawStr((128 - u8g2.getStrWidth("Rebooting..."))/2, 40, "Rebooting...");
+            u8g2.sendBuffer();
+            ESP.restart();
             break;
         }
         // =======================================
@@ -295,7 +367,7 @@ void sendBoxStatus() {
 }
 
 void sendMedicationTaken(uint8_t slot) {
-    if (!bleDeviceConnected || slot > 7) return;
+    if (!bleDeviceConnected || slot < 1 || slot > MAX_ALARM_SLOTS) return;
     Serial.printf("DEBUG: Sending medication taken for slot %d.\n", slot);
     uint8_t packet[2] = {CMD_REPORT_TAKEN, slot};
     pDataEventCharacteristic->setValue(packet, 2);

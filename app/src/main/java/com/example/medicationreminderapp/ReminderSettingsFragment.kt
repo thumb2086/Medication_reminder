@@ -455,7 +455,7 @@ class ReminderSettingsFragment : Fragment() {
             viewModel.updateMedication(updatedMed)
             alarmScheduler.schedule(updatedMed)
             
-            val firstTimeInMillis = updatedMed.times.values.firstOrNull()
+            val firstTimeInMillis = updatedMed.times.toSortedMap().values.firstOrNull()
             if (firstTimeInMillis != null) {
                 val cal = Calendar.getInstance().apply { timeInMillis = firstTimeInMillis }
                 syncAlarmToEsp32(updatedMed.slotNumber, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true)
@@ -489,7 +489,7 @@ class ReminderSettingsFragment : Fragment() {
             newMedications.forEach { med -> 
                 alarmScheduler.schedule(med)
                 
-                val firstTimeInMillis = med.times.values.firstOrNull()
+                val firstTimeInMillis = med.times.toSortedMap().values.firstOrNull()
                 if (firstTimeInMillis != null) {
                     val cal = Calendar.getInstance().apply { timeInMillis = firstTimeInMillis }
                     syncAlarmToEsp32(med.slotNumber, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true)

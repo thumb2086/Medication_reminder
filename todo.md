@@ -1,5 +1,12 @@
 # Medication Reminder - Unified Development Roadmap
 
+## v1.6.3: 提醒流程與穩定性修正 (Reminder Reliability)
+- [x] **ESP32 鬧鐘非阻塞化：** 限制 WS2812 更新頻率、移除提醒路徑的 blocking delay，並讓提醒期間 BLE/Wi-Fi 繼續服務。
+- [x] **鬧鐘協定修正：** 修正 `0x41` 欄位解析、支援 1-8 藥倉獨立鬧鐘、保存/遷移設定，並回報正確藥倉。
+- [x] **時間與網路穩定性：** 移除 `getLocalTime()` 的 5 秒阻塞、讓 NTP 非同步、限制天氣 HTTP timeout，並統一 UTC+8。
+- [x] **Android 排程修正：** 使用獨立 dose ID、保留隔日提醒、遵守藥物日期範圍、exact alarm fallback，以及從 Room 在開機重建提醒。
+- [x] **韌體安全與輸入驗證：** 移除提交的預設 Wi-Fi/API/OTA 密碼，改用私有 build flags，並加入 BLE 封包與 OTA 邊界檢查。
+
 ## v1.5.5: 報告功能重構 (Report Feature Refactoring)
 - [x] **將藥物報告功能獨立成一個分頁 (Separate Report into its own Tab):**
     - [x] **UI/UX:** 建立新的 `fragment_report.xml`，並將報告相關的圖表 (BarChart)、時間範圍選擇器 (RadioGroup) 及分享按鈕 (Button) 從 `fragment_history.xml` 遷移至此。

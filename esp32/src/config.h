@@ -1,13 +1,25 @@
 #pragma once
 
 #include <Arduino.h>
+#include <U8g2lib.h>
 
 // ==================== 韌體版本 ====================
-#define FIRMWARE_VERSION "v22.2"
+#define FIRMWARE_VERSION "v22.3"
 
 // ==================== 硬體與儲存常數 ====================
 #define MAX_HISTORY 4800
 #define HISTORY_WINDOW_SIZE 60
+#define MAX_ALARM_SLOTS 8
+#define NUM_MENU_ITEMS 5
+
+// Secrets must be supplied as private build flags, for example
+// -DOPENWEATHER_API_KEY=\"...\" -DOTA_PASSWORD=\"...\".
+#ifndef OPENWEATHER_API_KEY
+#define OPENWEATHER_API_KEY ""
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""
+#endif
 
 // ==================== 腳位定義 ====================
 #define I2C_SDA_PIN 22
@@ -25,7 +37,7 @@
 #define WS2812_PIN 15
 #define NUM_LEDS 64
 
-// ==================== Wi-Fi & NTP & OTA (宣告) ====================
+// ==================== Wi-Fi & NTP (宣告) ====================
 extern const char* default_ssid;
 extern const char* default_password;
 extern String openWeatherMapApiKey;

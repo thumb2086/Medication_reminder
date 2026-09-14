@@ -36,9 +36,12 @@ DHT dht(DHT_PIN, DHT_TYPE);
 Adafruit_NeoPixel pixels(NUM_LEDS, WS2812_PIN, NEO_GRB + NEO_KHZ800);
 
 // ---- Wi-Fi & NTP & OTA 設定 ----
-const char* default_ssid = "charlie phone";
-const char* default_password = "12345678";
-String openWeatherMapApiKey = "ac1003d80943887d3d29d609afea98db";
+// Do not ship Wi-Fi credentials or a third-party API key in firmware.
+// Configure Wi-Fi through the app and provide an API key through a private
+// build configuration if weather data is required.
+const char* default_ssid = "";
+const char* default_password = "";
+String openWeatherMapApiKey = OPENWEATHER_API_KEY;
 String city = "Taipei";
 String countryCode = "TW";
 const float TEMP_CALIBRATION_OFFSET = 2.4;
@@ -101,11 +104,18 @@ float cachedHum = 0.0;
 bool sensorDataValid = false;
 unsigned long lastSensorReadTime = 0;
 const unsigned long SENSOR_READ_INTERVAL = 2500;
-uint8_t alarmHour = 0;
-uint8_t alarmMinute = 0;
-bool alarmEnabled = false;
+uint8_t alarmHours[MAX_ALARM_SLOTS] = {0};
+uint8_t alarmMinutes[MAX_ALARM_SLOTS] = {0};
+bool alarmEnabled[MAX_ALARM_SLOTS] = {false};
 bool isAlarmRinging = false;
+uint8_t activeAlarmSlot = 0;
+time_t lastAlarmTriggerMinute[MAX_ALARM_SLOTS] = {0};
 unsigned long lastAlarmCheckTime = 0;
+unsigned long lastAlarmLedUpdate = 0;
+unsigned long lastAlarmToneTime = 0;
+bool alarmLedOn = false;
+volatile bool servoRequestPending = false;
+volatile int pendingServoAngle = 0;
 
 
 void returnToMainScreen() {
@@ -120,6 +130,10 @@ void setup() {
     Serial.begin(115200);
     delay(3000); 
     Serial.printf("\n--- SmartMedBox Firmware %s ---\n", FIRMWARE_VERSION);
+    // Keep BLE time sync and NTP time in the same local timezone (UTC+8).
+    // POSIX TZ uses the opposite sign for the UTC offset.
+    setenv("TZ", "GMT-8", 1);
+    tzset();
     Serial.println("DEBUG: Starting setup().");
     pinMode(ENCODER_PSH_PIN, INPUT_PULLUP);
     pinMode(BUTTON_CONFIRM_PIN, INPUT_PULLUP);
@@ -164,8 +178,11 @@ void loop() {
         // 可以加上超時邏輯
         if (millis() - otaStartTime > 60000) { // 60 秒超時
             Serial.println("ERROR: BLE OTA timed out!");
+            Update.abort();
             isBleOtaInProgress = false;
+            otaBytesReceived = 0;
         }
+        delay(1); // Let the BLE/Wi-Fi FreeRTOS tasks run while OTA is active.
         return;
     }
 
@@ -185,35 +202,25 @@ void loop() {
         return;
     }
 
-    if (isAlarmRinging) {
-        if ((millis() / 200) % 2 == 0) {
-            pixels.fill(pixels.Color(255, 0, 0));
-        } else {
-            pixels.clear();
-        }
-        pixels.show();
-        if (digitalRead(BUTTON_CONFIRM_PIN) == LOW) {
-            isAlarmRinging = false;
-            pixels.clear();
-            pixels.show();
-            Serial.println("DEBUG: Alarm stopped by user.");
-            delay(500); 
-        }
-    }
+    serviceServo();
+
+    // Alarm handling is deliberately incremental.  Calling pixels.show() on every
+    // loop iteration keeps 64 WS2812 LEDs busy for roughly 2 ms each time and can
+    // starve BLE/Wi-Fi.  handleAlarm() updates the strip only on a state change.
+    checkAlarm();
+    handleAlarm();
 
     handleWiFiConnection();
     handleHistoricDataTransfer();
     handleRealtimeData();
     updateSensorReadings();
-    checkAlarm();
     handleEncoder();
     handleEncoderPush();
 
     if (!isAlarmRinging) {
         handleButtons();
+        handleBackButton();
     }
-
-    handleBackButton();
 
     if (wifiState == WIFI_CONNECTED && millis() - lastNTPResync >= NTP_RESYNC_INTERVAL) {
         Serial.println("DEBUG: NTP resync interval reached, forcing sync.");
@@ -225,10 +232,12 @@ void loop() {
             addDataToHistory(cachedTemp, cachedHum, WiFi.RSSI());
         }
     }
-    if (wifiState == WIFI_CONNECTED && millis() - lastWeatherUpdate > WEATHER_INTERVAL) {
+    // Network requests are bounded in fetchWeatherData(), but do not start one
+    // while an alarm is active.  The reminder path must remain responsive.
+    if (!isAlarmRinging && wifiState == WIFI_CONNECTED && millis() - lastWeatherUpdate >= WEATHER_INTERVAL) {
         Serial.println("DEBUG: Weather update interval reached, fetching new data.");
-        fetchWeatherData();
         lastWeatherUpdate = millis();
+        fetchWeatherData();
     }
     if (millis() - lastDisplayUpdate >= displayInterval) {
         updateDisplay();

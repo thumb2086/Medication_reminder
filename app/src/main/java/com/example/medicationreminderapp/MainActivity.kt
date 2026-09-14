@@ -378,12 +378,12 @@ import javax.inject.Inject
     }
 
     override fun onBoxStatusUpdate(slotMask: Byte) {
-         val slotNumber = slotMask.toInt()
-        if (slotNumber in 1..8) { // Confirmation for guided fill
-             runOnUiThread {
-                Log.d("MainActivity", "Slot $slotNumber filled confirmation received.")
-            }
-        }
+        // 0x80 carries a bit mask, not a single slot number.
+        val mask = slotMask.toInt() and 0xFF
+        val occupiedSlots = (1..8)
+            .filter { mask and (1 shl (it - 1)) != 0 }
+            .joinToString(",")
+        Log.d("MainActivity", "Pillbox status mask=0x${mask.toString(16)}, occupied slots=$occupiedSlots")
     }
 
     override fun onOtaProgressUpdate(progress: Int) {

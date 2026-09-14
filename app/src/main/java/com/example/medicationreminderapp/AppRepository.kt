@@ -17,6 +17,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
 import com.google.gson.reflect.TypeToken
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -61,10 +62,15 @@ class AppRepository @Inject constructor(
     private val sharedPreferences: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
     private val scope = CoroutineScope(Dispatchers.IO) // Repository scope for IO operations
+    private val migrationReady = CompletableDeferred<Unit>()
 
     init {
         scope.launch {
-            checkAndMigrateData()
+            try {
+                checkAndMigrateData()
+            } finally {
+                migrationReady.complete(Unit)
+            }
         }
 
         // Now, the repository's data streams are powered by Room's Flows.
@@ -237,6 +243,12 @@ class AppRepository @Inject constructor(
 
 
     // --- Medication Management ---
+
+    /** Read the Room source of truth for boot-time alarm restoration. */
+    suspend fun getMedicationsForScheduling(): List<Medication> {
+        migrationReady.await()
+        return medicationDao.getAllMedications().first().map { it.toDomainModel() }
+    }
 
     fun addMedications(newMedications: List<Medication>) {
          scope.launch {

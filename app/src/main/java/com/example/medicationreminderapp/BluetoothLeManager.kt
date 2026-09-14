@@ -511,6 +511,11 @@ class BluetoothLeManager @Inject constructor(
     }
 
     fun setAlarm(slot: Int, hour: Int, minute: Int, enable: Boolean) {
+        if (slot !in 1..8 || hour !in 0..23 || minute !in 0..59) {
+            Log.w(TAG, "Ignoring invalid alarm: slot=$slot time=$hour:$minute")
+            return
+        }
+        // Firmware packet: opcode, slot(1..8), hour, minute, enable.
         val command = byteArrayOf(
             0x41.toByte(),
             slot.toByte(),

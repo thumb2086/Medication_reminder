@@ -8,26 +8,50 @@
 #include <Preferences.h>
 #include "SPIFFS.h"
 #include <Adafruit_NeoPixel.h>
+#include <time.h>
+
+#include "config.h"
 
 // ==================== 列舉 (Enums) ====================
 enum WiFiState { WIFI_IDLE, WIFI_CONNECTING, WIFI_CONNECTED, WIFI_FAILED };
-enum ScreenState { SCREEN_TIME, SCREEN_WEATHER, SCREEN_HISTORY_CHART, SCREEN_PILL_STATUS };
-enum UIMode { UI_MODE_MAIN_SCREENS, UI_MODE_SYSTEM_MENU, UI_MODE_HISTORY_VIEW };
-enum EncoderMode { MODE_NAVIGATION, MODE_VALUE_CHANGE, MODE_MENU_SELECTION, MODE_HISTORY_SCROLL };
-enum SystemMenuItem { MENU_ITEM_WIFI, MENU_ITEM_OTA, MENU_ITEM_INFO, MENU_ITEM_REBOOT };
+enum ScreenState {
+    SCREEN_TIME,
+    SCREEN_DATE,
+    SCREEN_WEATHER,
+    SCREEN_SENSOR,
+    SCREEN_TEMP_CHART,
+    SCREEN_HUM_CHART,
+    SCREEN_RSSI_CHART,
+    SCREEN_SYSTEM
+};
+enum UIMode { UI_MODE_MAIN_SCREENS, UI_MODE_SYSTEM_MENU, UI_MODE_INFO_SCREEN };
+enum EncoderMode {
+    MODE_NAVIGATION,
+    MODE_VALUE_CHANGE,
+    MODE_MENU_SELECTION,
+    MODE_HISTORY_SCROLL,
+    MODE_VIEW_ADJUST
+};
+enum SystemMenuItem {
+    MENU_ITEM_WIFI,
+    MENU_ITEM_OTA,
+    MENU_ITEM_INFO,
+    MENU_ITEM_REBOOT,
+    MENU_ITEM_BACK
+};
 
 // ==================== 結構 (Structs) ====================
 struct WeatherData {
     String description;
-    float temp;
-    int humidity;
-    bool isValid = false;
+    float temp = 0.0f;
+    int humidity = 0;
+    bool valid = false;
 };
 
 struct DataPoint {
     float temp;
     float hum;
-    long rssi;
+    int16_t rssi;
 };
 
 // ==================== 全域物件宣告 ====================
@@ -50,7 +74,7 @@ extern EncoderMode currentEncoderMode;
 extern int NUM_SCREENS;
 extern ScreenState currentPageIndex;
 extern WeatherData weatherData;
-extern DataPoint historyWindowBuffer[60];
+extern DataPoint historyWindowBuffer[HISTORY_WINDOW_SIZE];
 extern int historyIndex;
 extern int historyCount;
 extern int historyViewOffset;
@@ -93,26 +117,40 @@ extern unsigned long lastSensorReadTime;
 extern const unsigned long SENSOR_READ_INTERVAL;
 
 // --- Alarm State ---
-extern uint8_t alarmHour;
-extern uint8_t alarmMinute;
-extern bool alarmEnabled;
+// The Android app uses the pillbox compartment number (1..8) as the alarm slot.
+// Keep one independent schedule per compartment instead of silently overwriting
+// the previous alarm whenever another medication is saved.
+extern uint8_t alarmHours[MAX_ALARM_SLOTS];
+extern uint8_t alarmMinutes[MAX_ALARM_SLOTS];
+extern bool alarmEnabled[MAX_ALARM_SLOTS];
 extern bool isAlarmRinging;
+extern uint8_t activeAlarmSlot;
+extern time_t lastAlarmTriggerMinute[MAX_ALARM_SLOTS];
 extern unsigned long lastAlarmCheckTime;
+extern unsigned long lastAlarmLedUpdate;
+extern unsigned long lastAlarmToneTime;
+extern bool alarmLedOn;
+
+// --- Servo command state ---
+// BLE callbacks only enqueue a target; the main loop owns the LEDC peripheral.
+extern volatile bool servoRequestPending;
+extern volatile int pendingServoAngle;
 
 // ==================== 函式原型宣告 ====================
-// (Functions defined in .ino or other .cpp files)
 void startWiFiConnection();
 void syncTimeNTPForce();
 void fetchWeatherData();
 void updateScreens();
 void playConfirmSound();
 void runPOST();
-void addDataToHistory(float temp, float hum, long rssi);
+void addDataToHistory(float temp, float hum, int16_t rssi);
 void initializeHistoryFile();
 void loadHistoryMetadata();
 void loadPersistentStates();
 void updateSensorReadings();
 void checkAlarm();
+void handleAlarm();
+void stopAlarm(bool doseTaken);
 void handleWiFiConnection();
 void handleHistoricDataTransfer();
 void handleRealtimeData();
@@ -123,5 +161,9 @@ void handleBackButton();
 void updateDisplay();
 void setupBLE();
 void handleCommand(uint8_t* data, size_t length);
+void sendBoxStatus();
+void sendMedicationTaken(uint8_t slot);
+void sendSensorDataReport();
 void sendTimeSyncAck();
 void sendErrorReport(uint8_t errorCode);
+void guideToSlot(int slot);

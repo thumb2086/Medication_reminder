@@ -1,3 +1,21 @@
+### v1.6.3: 提醒流程與跨裝置穩定性修正 (Reminder Reliability Fixes)
+*   **ESP32 非阻塞提醒:**
+    *   修正 WS2812 在鬧鐘期間每次 `loop()` 都呼叫 `pixels.show()`，避免長時間佔用 CPU/關閉中斷而造成 BLE/Wi-Fi 看似堵塞。
+    *   將鬧鐘 LED、蜂鳴器、按鍵確認改為以 `millis()` 驅動的狀態機；確認按鈕會回報正確的藥倉，不再使用 `delay(500)`。
+    *   `checkAlarm()` 改用非阻塞的 `time()`，不再在 NTP 未完成時呼叫最多等待 5 秒的 `getLocalTime()`；也不再要求剛好落在 `tm_sec == 0` 才觸發。
+    *   限制 Wi-Fi 連線期間的 Serial 除錯輸出，並避免把天氣 API key 寫入 URL log。
+    *   伺服馬達指令改由主迴圈服務，避免 BLE callback 被 500 ms 的馬達延遲卡住；NTP 設定改為非同步，天氣 HTTP 請求加入 2 秒連線/讀取逾時。
+*   **鬧鐘協定與資料:**
+    *   修正 `0x41` 封包欄位解析錯位：Android 傳送的是 `[opcode, slot, hour, minute, enable]`，ESP32 現在正確支援 1-8 藥倉並各自保存設定。
+    *   加入舊版單一鬧鐘資料遷移、歷史檔案 metadata 範圍檢查，以及 BLE 封包長度/OTA 大小驗證。
+    *   統一 BLE time sync 的 UTC+8 時區，避免沒有 Wi-Fi 時提醒時間偏移。
+    *   移除韌體內的預設 Wi-Fi 帳密、OpenWeather API key 與 OTA 密碼；改由私有 build flags 注入，未注入時停用天氣/OTA。
+*   **Android 排程:**
+    *   每個服藥時間使用獨立 dose/request ID，修正同一藥物多次服用互相覆蓋的 missed-dose 狀態。
+    *   確認一次服藥不再取消隔日提醒；排程尊重開始/結束日期，沒有 exact-alarm 權限時改用 inexact fallback。
+    *   開機從 Room 目前資料重建排程，而不是讀取過期的 SharedPreferences 快照；刪除藥物時一併清除 missed-dose alarm。
+*   **影響檔案:** `esp32/`（含 `input.cpp`）、`app/src/main/java/com/example/medicationreminderapp/{AlarmScheduler,AlarmReceiver,MedicationTakenReceiver,MissedDoseCheckReceiver,BootReceiver,AppRepository,BluetoothLeManager,MainActivity,ReminderSettingsFragment}.kt`, `AndroidManifest.xml`, `README.md`, `README_cn.md`。
+
 ### v1.6.1: 角色補充包自動更新 (Character Pack Auto-Update)
 *   **移除手動匯入功能 (Manual Import Removal):**
     *   **UI/UX:** 從設定頁面移除「匯入角色設定」按鈕。

@@ -13,22 +13,30 @@ import java.util.Calendar
 
 class AlarmReceiver : BroadcastReceiver() {
     companion object {
-        const val MISSED_DOSE_CHECK_REQUEST_CODE_OFFSET = 1000000
+        const val MISSED_DOSE_CHECK_REQUEST_CODE_OFFSET = 1_000_000
+        private const val PREFS_NAME = "medication_prefs"
+
+        fun dosePreferenceKey(doseKey: Int): String = "medication_taken_$doseKey"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         val medicationName = intent.getStringExtra("medicationName") ?: "藥物"
         val dosage = intent.getStringExtra("dosage") ?: ""
-        val notificationId = intent.getIntExtra("notificationId", -1)
         val requestCode = intent.getIntExtra("requestCode", -1)
+        val notificationId = intent.getIntExtra("notificationId", requestCode)
+        val slotNumber = intent.getIntExtra("slotNumber", -1)
+        val endDate = intent.getLongExtra("endDate", Long.MAX_VALUE)
 
-        if (notificationId == -1 || requestCode == -1) return
+        if (requestCode < 0 || notificationId < 0) return
+        if (endDate != Long.MAX_VALUE && System.currentTimeMillis() > endOfDay(endDate).timeInMillis) {
+            return
+        }
 
-        // 1. Show notification
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val takenIntent = Intent(context, MedicationTakenReceiver::class.java).apply {
             putExtra("notification_id", notificationId)
             putExtra("requestCode", requestCode)
+            putExtra("slotNumber", slotNumber)
         }
         val takenPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -42,96 +50,104 @@ class AlarmReceiver : BroadcastReceiver() {
             .setContentTitle("該吃藥了！")
             .setContentText("請服用 $medicationName, 劑量 $dosage")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(false)
             .addAction(R.drawable.ic_launcher_foreground, "我已服用", takenPendingIntent)
             .build()
 
         notificationManager.notify(notificationId, notification)
 
-        // 2. Schedule a check for missed dose
-        scheduleMissedDoseCheck(context, notificationId, medicationName)
-
-        // 3. Reschedule for the next day
-        scheduleNextAlarm(context, intent, requestCode)
+        scheduleMissedDoseCheck(context, requestCode, notificationId, medicationName)
+        scheduleNextAlarm(context, intent, requestCode, endDate)
     }
 
-    private fun scheduleMissedDoseCheck(context: Context, notificationId: Int, medicationName: String) {
+    private fun scheduleMissedDoseCheck(
+        context: Context,
+        doseKey: Int,
+        notificationId: Int,
+        medicationName: String
+    ) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-
         val missedDoseIntent = Intent(context, MissedDoseCheckReceiver::class.java).apply {
+            putExtra("doseKey", doseKey)
+            putExtra("requestCode", doseKey)
             putExtra("notificationId", notificationId)
             putExtra("medicationName", medicationName)
         }
-
         val missedDosePendingIntent = PendingIntent.getBroadcast(
             context,
-            notificationId + MISSED_DOSE_CHECK_REQUEST_CODE_OFFSET,
+            doseKey + MISSED_DOSE_CHECK_REQUEST_CODE_OFFSET,
             missedDoseIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val checkTime = Calendar.getInstance().apply {
-            add(Calendar.MINUTE, 30) // Check after 30 minutes
+        val checkTime = Calendar.getInstance().apply { add(Calendar.MINUTE, 30) }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putBoolean(dosePreferenceKey(doseKey), false)
         }
-
-        // Mark as pending
-        val prefs = context.getSharedPreferences("medication_prefs", Context.MODE_PRIVATE)
-        prefs.edit {
-            putBoolean("medication_taken_$notificationId", false)
-        }
-
-        alarmManager.setExactAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            checkTime.timeInMillis,
-            missedDosePendingIntent
-        )
+        setAlarmSafely(alarmManager, checkTime.timeInMillis, missedDosePendingIntent)
     }
 
-    private fun scheduleNextAlarm(context: Context, originalIntent: Intent, requestCode: Int) {
+    private fun scheduleNextAlarm(
+        context: Context,
+        originalIntent: Intent,
+        requestCode: Int,
+        endDate: Long
+    ) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val nextAlarmTime = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
 
-        val nextAlarmTime = Calendar.getInstance().apply {
-            add(Calendar.DAY_OF_YEAR, 1)
+        // Do not keep rescheduling a medication after its configured end date.
+        if (endDate != Long.MAX_VALUE && nextAlarmTime.timeInMillis > endOfDay(endDate).timeInMillis) {
+            return
         }
 
         val nextIntent = Intent(context, AlarmReceiver::class.java).apply {
-            putExtras(originalIntent.extras!!)
+            originalIntent.extras?.let { putExtras(it) }
         }
-        
         val nextPendingIntent = PendingIntent.getBroadcast(
             context,
             requestCode,
             nextIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        setAlarmSafely(alarmManager, nextAlarmTime.timeInMillis, nextPendingIntent)
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (alarmManager.canScheduleExactAlarms()) {
-                try {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        nextAlarmTime.timeInMillis,
-                        nextPendingIntent
-                    )
-                } catch (_: SecurityException) {
-                    scheduleInexactAlarm(alarmManager, nextAlarmTime.timeInMillis, nextPendingIntent)
-                }
+    private fun setAlarmSafely(
+        alarmManager: AlarmManager,
+        timeInMillis: Long,
+        pendingIntent: PendingIntent
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                alarmManager.canScheduleExactAlarms()
+            ) {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    timeInMillis,
+                    pendingIntent
+                )
             } else {
-                scheduleInexactAlarm(alarmManager, nextAlarmTime.timeInMillis, nextPendingIntent)
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    timeInMillis,
+                    pendingIntent
+                )
             }
-        } else {
-            alarmManager.setExactAndAllowWhileIdle(
+        } catch (_: SecurityException) {
+            alarmManager.setAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
-                nextAlarmTime.timeInMillis,
-                nextPendingIntent
+                timeInMillis,
+                pendingIntent
             )
         }
     }
 
-    private fun scheduleInexactAlarm(alarmManager: AlarmManager, timeInMillis: Long, pendingIntent: PendingIntent) {
-        alarmManager.setAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            timeInMillis,
-            pendingIntent
-        )
+    private fun endOfDay(dateMillis: Long): Calendar = Calendar.getInstance().apply {
+        timeInMillis = dateMillis
+        set(Calendar.HOUR_OF_DAY, 23)
+        set(Calendar.MINUTE, 59)
+        set(Calendar.SECOND, 59)
+        set(Calendar.MILLISECOND, 999)
     }
 }
